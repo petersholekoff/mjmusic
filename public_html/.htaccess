@@ -1,0 +1,79 @@
+ErrorDocument 404 /404.php
+
+Options -Indexes
+DirectoryIndex index.php index.html
+
+RewriteEngine On
+
+# --- Canonical host in a single hop -----------------------------------------
+# www + http -> https://mjmusic.top in one redirect
+RewriteCond %{HTTP_HOST} ^www\.mjmusic\.top$ [NC]
+RewriteRule ^ https://mjmusic.top%{REQUEST_URI} [R=301,L]
+
+# http -> https
+RewriteCond %{HTTPS} !=on
+RewriteRule ^ https://mjmusic.top%{REQUEST_URI} [R=301,L]
+
+# --- Block sensitive / leftover files ---------------------------------------
+RewriteRule ^\.git(/|$) - [F,L]
+RewriteRule (^|/)\.(?!well-known/) - [F,L]
+
+<FilesMatch "(^#.*#|\.bak|\.old$|\.orig$|\.swp$|~$|^README|^composer\.(json|lock)$|^\.env)">
+  Require all denied
+</FilesMatch>
+
+# --- Pretty routes -----------------------------------------------------------
+# /index.php -> /
+RewriteCond %{THE_REQUEST} \s/+index\.php[\s?] [NC]
+RewriteRule ^index\.php$ / [R=301,L]
+
+# /downloads and /releases (with or without trailing slash)
+RewriteRule ^downloads/?$ downloads.php [R=301,L]
+RewriteRule ^releases/?$ releases.php [R=301,L]
+
+# /song.php?id=... -> /song/... (legacy id links)
+RewriteCond %{THE_REQUEST} \s/+song\.php\?id=([^&\s]+)\s [NC]
+RewriteRule ^song\.php$ /song/%1? [R=301,L]
+
+# Song pages (trailing slash tolerated)
+RewriteRule ^song/([^/]+)/?$ song.php?id=$1 [L,QSA]
+
+# Dynamic sitemap
+RewriteRule ^sitemap\.xml$ sitemap.php [L]
+
+# --- Cache policy ------------------------------------------------------------
+<IfModule mod_expires.c>
+  ExpiresActive On
+  ExpiresByType image/jpeg "access plus 30 days"
+  ExpiresByType image/png "access plus 30 days"
+  ExpiresByType image/webp "access plus 30 days"
+  ExpiresByType image/gif "access plus 30 days"
+  ExpiresByType image/x-icon "access plus 30 days"
+  ExpiresByType audio/mpeg "access plus 1 year"
+  ExpiresByType text/css "access plus 30 days"
+  ExpiresByType application/javascript "access plus 30 days"
+</IfModule>
+
+<IfModule mod_headers.c>
+  <FilesMatch "\.(jpg|jpeg|png|webp|gif|ico|css|js|woff2?)$">
+    Header set Cache-Control "public, max-age=2592000"
+  </FilesMatch>
+  <FilesMatch "\.mp3$">
+    Header set Cache-Control "public, max-age=31536000, immutable"
+  </FilesMatch>
+  # Self-hosted, content-addressed media (per YouTube video id)
+  <If "%{REQUEST_URI} =~ m#^/(thumbs|og)/#">
+    Header set Cache-Control "public, max-age=31536000, immutable"
+  </If>
+
+  Header always set Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+  Header always set Cross-Origin-Opener-Policy "same-origin"
+  Header always set X-Robots-Tag "index, follow" env=!MJ_NOINDEX
+</IfModule>
+
+# Never index the admin endpoints
+<FilesMatch "^(badmin|cookie-sync|download|play)\.php$">
+  <IfModule mod_headers.c>
+    Header always set X-Robots-Tag "noindex, nofollow"
+  </IfModule>
+</FilesMatch>

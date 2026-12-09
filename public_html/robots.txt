@@ -1,0 +1,10 @@
+User-agent: *
+Allow: /
+
+Disallow: /badmin.php
+Disallow: /cookie-sync.php
+Disallow: /download.php
+Disallow: /play.php
+Disallow: /data/
+
+Sitemap: https://mjmusic.top/sitemap.xml

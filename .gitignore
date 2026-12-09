@@ -1,0 +1,31 @@
+# Secrets / local config
+data/db-config.php
+data/admin-config.php
+data/*.local.php
+
+# Runtime / generated
+data/admin-attempts.json
+data/mp3-durations.json
+data/youtube-feed-*.xml
+data/media-src/
+data/cf-ranges.txt
+data/*.log
+
+# Media / content (not part of clean install)
+public_html/downloads/*.mp3
+public_html/downloads/*.mp4
+public_html/downloads/*.json
+public_html/downloads/.sync.lock
+public_html/thumbs/
+public_html/og/
+
+# OS/editor junk
+.DS_Store
+Thumbs.db
+*.swp
+
+!public_html/downloads/.gitkeep
+
+# Local stats snapshots (no data in install package)
+data/site-stats.json
+data/download-stats.json
