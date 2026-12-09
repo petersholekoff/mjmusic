@@ -102,13 +102,70 @@ function mj_admin_config(): ?array {
     $c = @include MJ_ADMIN_CONFIG;
     return is_array($c) ? $c : null;
 }
+
+function mj_admin_user_by_username(string $username): ?array {
+    $pdo = mj_db();
+    if (!$pdo) return null;
+    try {
+        $st = $pdo->prepare("SELECT id,username,display_name,password_hash,role,is_active FROM users WHERE username=? LIMIT 1");
+        $st->execute([$username]);
+        $row = $st->fetch();
+        return is_array($row) ? $row : null;
+    } catch (Throwable $e) { return null; }
+}
+
+function mj_admin_user_by_id(int $id): ?array {
+    $pdo = mj_db();
+    if (!$pdo) return null;
+    try {
+        $st = $pdo->prepare("SELECT id,username,display_name,password_hash,role,is_active FROM users WHERE id=? LIMIT 1");
+        $st->execute([$id]);
+        $row = $st->fetch();
+        return is_array($row) ? $row : null;
+    } catch (Throwable $e) { return null; }
+}
+
+function mj_admin_find_user_for_login(string $username): ?array {
+    $u = mj_admin_user_by_username($username);
+    if ($u) return $u;
+    // Back-compat: allow "admin" when only legacy single-password config exists.
+    $pdo = mj_db();
+    if ($pdo) {
+        try {
+            $n = (int)$pdo->query("SELECT COUNT(*) FROM users")->fetchColumn();
+            if ($n === 0 && $username === 'admin') {
+                $cfg = mj_admin_config();
+                $hash = is_array($cfg) ? (string)($cfg['password_hash'] ?? '') : '';
+                if ($hash !== '') return ['id'=>0,'username'=>'admin','display_name'=>'Owner','password_hash'=>$hash,'role'=>'owner','is_active'=>1,'_legacy'=>true];
+            }
+        } catch (Throwable $e) { /* ignore */ }
+    } else {
+        $cfg = mj_admin_config();
+        $hash = is_array($cfg) ? (string)($cfg['password_hash'] ?? '') : '';
+        if ($username === 'admin' && $hash !== '') return ['id'=>0,'username'=>'admin','display_name'=>'Owner','password_hash'=>$hash,'role'=>'owner','is_active'=>1,'_legacy'=>true];
+    }
+    return null;
+}
+
 function mj_admin_verify_password(string $pw): bool {
+    // Legacy compatibility (used only as fallback)
     $cfg = mj_admin_config();
     $hash = is_array($cfg) ? (string)($cfg['password_hash'] ?? '') : '';
     return $hash !== '' && password_verify($pw, $hash);
 }
+
 function mj_admin_update_password(string $pw): bool {
+    $uid = (int)($_SESSION['mj_admin_uid'] ?? 0);
     $hash = password_hash($pw, PASSWORD_DEFAULT);
+    $pdo = mj_db();
+    if ($pdo && $uid > 0) {
+        try {
+            $st = $pdo->prepare("UPDATE users SET password_hash=? WHERE id=?");
+            $st->execute([$hash, $uid]);
+            if ($st->rowCount() >= 0) return true;
+        } catch (Throwable $e) { /* fallback below */ }
+    }
+    // Legacy file fallback
     $payload = "<?php\nreturn " . var_export(['password_hash' => $hash, 'updated_at' => gmdate('c')], true) . ";\n";
     $tmp = MJ_ADMIN_CONFIG . '.tmp';
     if (@file_put_contents($tmp, $payload) === false) return false;
@@ -118,7 +175,45 @@ function mj_admin_update_password(string $pw): bool {
     return true;
 }
 
-function mj_admin_is_authed(): bool { return !empty($_SESSION['mj_admin_auth']); }
+function mj_admin_current_user(): ?array {
+    if (empty($_SESSION['mj_admin_auth'])) return null;
+    $uid = (int)($_SESSION['mj_admin_uid'] ?? 0);
+    if ($uid > 0) {
+        $u = mj_admin_user_by_id($uid);
+        if ($u && (int)($u['is_active'] ?? 0) === 1) return $u;
+    }
+    // legacy session
+    if (!empty($_SESSION['mj_admin_legacy'])) {
+        return ['id'=>0,'username'=>'admin','display_name'=>'Owner','role'=>'owner','is_active'=>1];
+    }
+    return null;
+}
+
+function mj_admin_is_authed(): bool { return mj_admin_current_user() !== null; }
+
+function mj_admin_role(): string {
+    $u = mj_admin_current_user();
+    return is_array($u) ? (string)($u['role'] ?? 'editor') : '';
+}
+function mj_admin_is_owner(): bool { return mj_admin_role() === 'owner'; }
+
+function mj_audit(string $action, ?string $entityType = null, ?string $entityId = null, array $details = []): void {
+    $pdo = mj_db();
+    if (!$pdo) return;
+    $u = mj_admin_current_user();
+    try {
+        $st = $pdo->prepare("INSERT INTO audit_log (user_id,username,action,entity_type,entity_id,details_json,ip) VALUES (?,?,?,?,?,?,?)");
+        $st->execute([
+            $u ? (int)($u['id'] ?? 0) ?: null : null,
+            $u ? (string)($u['username'] ?? null) : null,
+            $action,
+            $entityType,
+            $entityId,
+            $details ? json_encode($details, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) : null,
+            (string)($_SERVER['REMOTE_ADDR'] ?? ''),
+        ]);
+    } catch (Throwable $e) { /* ignore */ }
+}
 
 function mj_admin_csrf(): string {
     if (empty($_SESSION['mj_csrf'])) $_SESSION['mj_csrf'] = bin2hex(random_bytes(24));
@@ -159,17 +254,38 @@ function mj_admin_redirect(string $view = 'dashboard', array $params = []): void
 }
 
 function mj_admin_enforce_session(): bool {
-    if (!mj_admin_is_authed()) return false;
+    if (empty($_SESSION['mj_admin_auth'])) return false;
     $now = time();
     $auth = (int)($_SESSION['mj_admin_auth'] ?? 0);
     $seen = (int)($_SESSION['mj_admin_seen'] ?? 0);
     if (($now - $auth) > MJ_ADMIN_MAXAGE || ($now - $seen) > MJ_ADMIN_IDLE) {
-        unset($_SESSION['mj_admin_auth'], $_SESSION['mj_admin_seen']);
+        unset($_SESSION['mj_admin_auth'], $_SESSION['mj_admin_seen'], $_SESSION['mj_admin_uid'], $_SESSION['mj_admin_user'], $_SESSION['mj_admin_role'], $_SESSION['mj_admin_legacy']);
         mj_admin_flash('warn', 'Сесията изтече. Влез отново.');
+        return false;
+    }
+    // Validate user still active (DB-backed sessions)
+    $uid = (int)($_SESSION['mj_admin_uid'] ?? 0);
+    if ($uid > 0) {
+        $u = mj_admin_user_by_id($uid);
+        if (!$u || (int)($u['is_active'] ?? 0) !== 1) {
+            $_SESSION = [];
+            mj_admin_flash('err', 'Акаунтът е деактивиран или липсва.');
+            return false;
+        }
+        $_SESSION['mj_admin_role'] = (string)($u['role'] ?? 'editor');
+        $_SESSION['mj_admin_user'] = (string)($u['username'] ?? '');
+    } elseif (empty($_SESSION['mj_admin_legacy'])) {
         return false;
     }
     $_SESSION['mj_admin_seen'] = $now;
     return true;
+}
+
+function mj_admin_require_owner(): void {
+    if (!mj_admin_is_owner()) {
+        mj_admin_flash('err', 'Нямаш права за това действие.');
+        mj_admin_redirect('dashboard');
+    }
 }
 
 /* -------------------------------------------------------------------------
@@ -222,20 +338,39 @@ function mj_admin_dispatch(): void {
             mj_admin_flash('err', 'Твърде много опити. Изчакай ' . (int)ceil($left / 60) . ' мин.');
             mj_admin_redirect('login');
         }
+        $username = trim((string)($_POST['username'] ?? 'admin'));
+        if ($username === '') $username = 'admin';
         $pw = (string)($_POST['password'] ?? '');
-        if (mj_admin_verify_password($pw)) {
+        $user = mj_admin_find_user_for_login($username);
+        $ok = false;
+        if (is_array($user) && (int)($user['is_active'] ?? 0) === 1) {
+            $hash = (string)($user['password_hash'] ?? '');
+            $ok = $hash !== '' && password_verify($pw, $hash);
+        }
+        if ($ok && is_array($user)) {
             mj_admin_reset_fail();
             session_regenerate_id(true);
             $_SESSION['mj_admin_auth'] = time();
             $_SESSION['mj_admin_seen'] = time();
             $_SESSION['mj_admin_ip'] = (string)($_SERVER['REMOTE_ADDR'] ?? '');
+            $_SESSION['mj_admin_uid'] = (int)($user['id'] ?? 0);
+            $_SESSION['mj_admin_user'] = (string)($user['username'] ?? 'admin');
+            $_SESSION['mj_admin_role'] = (string)($user['role'] ?? 'owner');
+            $_SESSION['mj_admin_legacy'] = !empty($user['_legacy']);
             $_SESSION['mj_csrf'] = bin2hex(random_bytes(24));
-            mj_admin_flash('ok', 'Добре дошъл.');
+            try {
+                $pdo = mj_db();
+                if ($pdo && (int)($user['id'] ?? 0) > 0) {
+                    $st = $pdo->prepare("UPDATE users SET last_login_at=NOW() WHERE id=?");
+                    $st->execute([(int)$user['id']]);
+                }
+            } catch (Throwable $e) { }
+            mj_audit('login', 'user', (string)($user['username'] ?? 'admin'));
+            mj_admin_flash('ok', 'Добре дошъл, ' . ($user['display_name'] ?: $user['username']) . '.');
             mj_admin_redirect('dashboard');
         }
         mj_admin_record_fail();
-        $cfg = mj_admin_config();
-        $why = $cfg === null ? 'Админ паролата не е конфигурирана.' : 'Грешна парола.';
+        $why = $user === null ? 'Грешен потребител или парола.' : 'Грешен потребител или парола.';
         mj_admin_flash('err', $why);
         mj_admin_redirect('login');
     }
@@ -260,7 +395,15 @@ function mj_admin_dispatch(): void {
             $cur = (string)($_POST['current'] ?? '');
             $new = (string)($_POST['new'] ?? '');
             $new2 = (string)($_POST['new2'] ?? '');
-            if (!mj_admin_verify_password($cur)) {
+            $me = mj_admin_current_user();
+            $curOk = false;
+            if ($me && (int)($me['id'] ?? 0) > 0) {
+                $row = mj_admin_user_by_id((int)$me['id']);
+                $curOk = is_array($row) && password_verify($cur, (string)($row['password_hash'] ?? ''));
+            } else {
+                $curOk = mj_admin_verify_password($cur); // legacy
+            }
+            if (!$curOk) {
                 mj_admin_flash('err', 'Текущата парола е грешна.');
             } elseif (strlen($new) < 12) {
                 mj_admin_flash('err', 'Новата парола трябва да е поне 12 символа.');
@@ -271,6 +414,7 @@ function mj_admin_dispatch(): void {
             } else {
                 session_regenerate_id(true);
                 $_SESSION['mj_csrf'] = bin2hex(random_bytes(24));
+                mj_audit('password_change', 'user', (string)($me['username'] ?? 'admin'));
                 mj_admin_flash('ok', 'Паролата е сменена.');
             }
             mj_admin_redirect('security');
@@ -293,6 +437,7 @@ function mj_admin_dispatch(): void {
                     $st->execute([$sid, isset($_POST['hidden']) ? 1 : 0, isset($_POST['pinned']) ? 1 : 0]);
                 } catch (Throwable $e) { /* ignore */ }
             }
+            mj_audit('song_save','song',$sid);
             mj_admin_flash('ok', 'Песента е запазена.');
             mj_admin_redirect('songs', ['song' => $sid]);
 
@@ -304,6 +449,7 @@ function mj_admin_dispatch(): void {
                     try {
                         $st = $pdo->prepare("UPDATE playlists SET title=?, sort_order=? WHERE playlist_id=?");
                         $st->execute([trim((string)($_POST['title'] ?? '')), (int)($_POST['sort_order'] ?? 0), $pid]);
+                        mj_audit('playlist_save','playlist',$pid);
                         mj_admin_flash('ok', 'Плейлистът е обновен.');
                     } catch (Throwable $e) { mj_admin_flash('err', 'Грешка при запис.'); }
                 }
@@ -326,7 +472,7 @@ function mj_admin_dispatch(): void {
                     } else {
                         @chmod($tmp, 0600);
                         if (!@rename($tmp, MJ_COOKIE_DEST)) { @unlink($tmp); $err = 'Неуспешно записване.'; }
-                        else { @chmod(MJ_COOKIE_DEST, 0600); mj_admin_flash('ok', 'Cookies файлът е качен.'); }
+                        else { @chmod(MJ_COOKIE_DEST, 0600); mj_audit('cookies_upload','sync'); mj_admin_flash('ok', 'Cookies файлът е качен.'); }
                     }
                 }
             }
@@ -334,7 +480,7 @@ function mj_admin_dispatch(): void {
                 if ($action === 'upload_sync' && !is_file(MJ_COOKIE_DEST)) {
                     mj_admin_flash('err', 'Няма cookies файл.');
                 } else {
-                    mj_admin_flash('ok', mj_admin_run_sync());
+                    $msg = mj_admin_run_sync(); mj_audit('sync_start','sync',null,['msg'=>$msg]); mj_admin_flash('ok', $msg);
                 }
             } elseif ($err !== '') {
                 mj_admin_flash('err', $err);
@@ -348,8 +494,28 @@ function mj_admin_dispatch(): void {
                 if ($k === 'analytics_enabled') $v = isset($_POST[$k]) ? '1' : '0';
                 mj_setting_set($k, $v);
             }
+            mj_audit('settings_save','settings');
+            mj_audit('settings_save','settings');
             mj_admin_flash('ok', 'Настройките са запазени.');
             mj_admin_redirect('settings');
+
+        case 'save_profile':
+            $pdo = mj_db();
+            if (!$pdo) { mj_admin_flash('err','Няма DB.'); mj_admin_redirect('profile'); }
+            $fields = ['name','tagline','bio','email','website','youtube_url','spotify_url','apple_url','facebook_url','x_url'];
+            $data = [];
+            foreach ($fields as $f) $data[$f] = trim((string)($_POST[$f] ?? ''));
+            try {
+                $st = $pdo->prepare("INSERT INTO artist_profile (id,name,tagline,bio,email,website,youtube_url,spotify_url,apple_url,facebook_url,x_url)
+                    VALUES (1,?,?,?,?,?,?,?,?,?,?)
+                    ON DUPLICATE KEY UPDATE name=VALUES(name),tagline=VALUES(tagline),bio=VALUES(bio),email=VALUES(email),website=VALUES(website),youtube_url=VALUES(youtube_url),spotify_url=VALUES(spotify_url),apple_url=VALUES(apple_url),facebook_url=VALUES(facebook_url),x_url=VALUES(x_url)");
+                $st->execute([$data['name'] ?: 'M&J Music',$data['tagline'],$data['bio'],$data['email'],$data['website'],$data['youtube_url'],$data['spotify_url'],$data['apple_url'],$data['facebook_url'],$data['x_url']]);
+                mj_setting_set('site_tagline', $data['tagline']);
+                mj_setting_set('contact_email', $data['email']);
+                mj_audit('profile_save','artist_profile','1');
+                mj_admin_flash('ok','Профилът е запазен.');
+            } catch (Throwable $e) { mj_admin_flash('err','Грешка при запис: '.$e->getMessage()); }
+            mj_admin_redirect('profile');
 
         case 'prune_stats':
             $days = max(30, min(3650, (int)($_POST['days'] ?? 365)));
@@ -381,9 +547,63 @@ function mj_admin_dispatch(): void {
             } else {
                 @mkdir(dirname(MJ_MEDIA_LOG), 0750, true);
                 @exec('nohup php ' . escapeshellarg(MJ_MEDIA_SCRIPT) . ' >> ' . escapeshellarg(MJ_MEDIA_LOG) . ' 2>&1 &');
+                mj_audit('regen_media', 'media');
                 mj_admin_flash('ok', 'Генерирането на thumbnail/OG изображения стартира.');
             }
             mj_admin_redirect('downloads');
+
+        case 'user_create':
+            mj_admin_require_owner();
+            $username = preg_replace('/[^a-zA-Z0-9._-]/', '', (string)($_POST['username'] ?? ''));
+            $display = trim((string)($_POST['display_name'] ?? ''));
+            $role = ((string)($_POST['role'] ?? 'editor') === 'owner') ? 'owner' : 'editor';
+            $pw = (string)($_POST['password'] ?? '');
+            if ($username === '' || strlen($username) < 3) mj_admin_flash('err', 'Потребителското име е твърде кратко.');
+            elseif (strlen($pw) < 12) mj_admin_flash('err', 'Паролата трябва да е поне 12 символа.');
+            else {
+                $pdo = mj_db();
+                if (!$pdo) mj_admin_flash('err', 'Няма DB връзка.');
+                else {
+                    try {
+                        $st = $pdo->prepare("INSERT INTO users (username,display_name,password_hash,role,is_active) VALUES (?,?,?,?,1)");
+                        $st->execute([$username, $display !== '' ? $display : $username, password_hash($pw, PASSWORD_DEFAULT), $role]);
+                        mj_audit('user_create', 'user', $username, ['role'=>$role]);
+                        mj_admin_flash('ok', 'Потребителят е създаден.');
+                    } catch (Throwable $e) { mj_admin_flash('err', 'Грешка: потребителят вероятно вече съществува.'); }
+                }
+            }
+            mj_admin_redirect('users');
+
+        case 'user_toggle':
+            mj_admin_require_owner();
+            $uid = (int)($_POST['user_id'] ?? 0);
+            $active = (int)($_POST['is_active'] ?? 0) === 1 ? 1 : 0;
+            $me = mj_admin_current_user();
+            if ($uid <= 0) { mj_admin_flash('err', 'Невалиден потребител.'); mj_admin_redirect('users'); }
+            if ($me && (int)$me['id'] === $uid && $active === 0) { mj_admin_flash('err', 'Не можеш да деактивираш собствения си акаунт.'); mj_admin_redirect('users'); }
+            $pdo = mj_db();
+            if ($pdo) {
+                try { $st=$pdo->prepare("UPDATE users SET is_active=? WHERE id=?"); $st->execute([$active,$uid]); mj_audit('user_toggle','user',(string)$uid,['active'=>$active]); mj_admin_flash('ok','Потребителят е обновен.'); }
+                catch (Throwable $e) { mj_admin_flash('err','Грешка при запис.'); }
+            }
+            mj_admin_redirect('users');
+
+        case 'user_reset_password':
+            mj_admin_require_owner();
+            $uid = (int)($_POST['user_id'] ?? 0);
+            $pw = (string)($_POST['password'] ?? '');
+            $pw2 = (string)($_POST['password2'] ?? '');
+            if ($uid <= 0) mj_admin_flash('err','Невалиден потребител.');
+            elseif (strlen($pw) < 12) mj_admin_flash('err','Паролата трябва да е поне 12 символа.');
+            elseif ($pw !== $pw2) mj_admin_flash('err','Паролите не съвпадат.');
+            else {
+                $pdo = mj_db();
+                if ($pdo) {
+                    try { $st=$pdo->prepare("UPDATE users SET password_hash=? WHERE id=?"); $st->execute([password_hash($pw,PASSWORD_DEFAULT),$uid]); mj_audit('user_reset_password','user',(string)$uid); mj_admin_flash('ok','Паролата е сменена.'); }
+                    catch (Throwable $e) { mj_admin_flash('err','Грешка при запис.'); }
+                }
+            }
+            mj_admin_redirect('users');
     }
 
     mj_admin_redirect('dashboard');
@@ -394,8 +614,9 @@ function mj_admin_dispatch(): void {
  * ---------------------------------------------------------------------- */
 
 function mj_admin_nav(): array {
-    return [
+    $nav = [
         'dashboard' => 'Табло',
+        'profile'   => 'Профил',
         'songs'     => 'Песни',
         'playlists' => 'Плейлисти',
         'downloads' => 'Файлове',
@@ -403,6 +624,11 @@ function mj_admin_nav(): array {
         'settings'  => 'Настройки',
         'security'  => 'Сигурност',
     ];
+    if (mj_admin_is_owner()) {
+        $nav['users'] = 'Потребители';
+        $nav['audit'] = 'Audit';
+    }
+    return $nav;
 }
 
 function mj_admin_header(string $active, string $title): void {
@@ -501,12 +727,15 @@ function mj_admin_view_login(): void {
     mj_admin_header('login', 'Вход');
     $locked = mj_admin_locked_for();
     $cfg = mj_admin_config();
+    $hasUsers = false;
+    $pdo = mj_db();
+    if ($pdo) { try { $hasUsers = ((int)$pdo->query("SELECT COUNT(*) FROM users")->fetchColumn()) > 0; } catch (Throwable $e) { $hasUsers = false; } }
     ?>
     <div class="login">
       <div class="card">
         <h2>Админ вход</h2>
-        <?php if ($cfg === null): ?>
-          <div class="flash err">Няма конфигурирана админ парола. Създай <code>data/admin-config.php</code>.</div>
+        <?php if (!$hasUsers && $cfg === null): ?>
+          <div class="flash err">Няма конфигуриран админ достъп. Пусни <code>php bin/migrate.php</code> или създай <code>data/admin-config.php</code>.</div>
         <?php endif; ?>
         <?php if ($locked > 0): ?>
           <div class="flash warn">Твърде много опити. Опитай след <?= (int)ceil($locked / 60) ?> мин.</div>
@@ -514,8 +743,10 @@ function mj_admin_view_login(): void {
         <form method="post">
           <?= mj_admin_csrf_field() ?>
           <input type="hidden" name="action" value="login">
+          <label for="username">Потребител</label>
+          <input type="text" id="username" name="username" value="admin" required autocomplete="username" autofocus>
           <label for="password">Парола</label>
-          <input type="password" id="password" name="password" required autocomplete="current-password" autofocus>
+          <input type="password" id="password" name="password" required autocomplete="current-password">
           <div class="row" style="margin-top:14px"><button class="btn primary" type="submit">Влез</button></div>
         </form>
       </div>
@@ -539,6 +770,7 @@ function mj_admin_view_dashboard(): void {
     $pstats = mj_all_play_counts();
     $totalDownloads = array_sum(array_map('intval', $dstats));
     $totalPlays = array_sum(array_map('intval', $pstats));
+    $me = mj_admin_current_user();
 
     $manifestPath = '/home/mjmusic/public_html/downloads/manifest.json';
     $manifestUpdated = '-';
@@ -569,6 +801,7 @@ function mj_admin_view_dashboard(): void {
 
     <div class="card" style="margin-top:16px">
       <h2>Системен статус</h2>
+      <?php if ($me): ?><p class="muted">Влязъл като: <b><?= h((string)($me['display_name'] ?: $me['username'])) ?></b> (<?= h((string)($me['role'] ?? '')) ?>)</p><?php endif; ?>
       <table>
         <tr><td>Manifest обновен</td><td><?= h($manifestUpdated) ?></td></tr>
         <tr><td>YouTube cookies</td><td><?= $cookieExists ? '<span class="badge on">наличен</span>' : '<span class="badge off">липсва</span>' ?></td></tr>
@@ -807,6 +1040,7 @@ function mj_admin_view_security(): void {
     $cfg = mj_admin_config();
     $auth = (int)($_SESSION['mj_admin_auth'] ?? 0);
     $ip = (string)($_SESSION['mj_admin_ip'] ?? '');
+    $me = mj_admin_current_user();
     $noAuthUntil = mj_admin_locked_for();
     $headers = [
         'HTTPS' => (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https'),
@@ -818,10 +1052,11 @@ function mj_admin_view_security(): void {
     <div class="card">
       <h2>Сесия</h2>
       <table>
+        <tr><td>Потребител</td><td><?= h($me ? ((string)($me['display_name'] ?: $me['username']) . ' (' . (string)$me['role'] . ')') : '-') ?></td></tr>
         <tr><td>Влязъл от</td><td><?= h($ip !== '' ? $ip : (string)($_SERVER['REMOTE_ADDR'] ?? '')) ?></td></tr>
         <tr><td>Сесия започна</td><td><?= $auth ? h(date('Y-m-d H:i:s', $auth)) : '-' ?></td></tr>
         <tr><td>Rate limit</td><td><?= $noAuthUntil > 0 ? '<span class="badge off">заключен ' . (int)ceil($noAuthUntil / 60) . ' мин</span>' : '<span class="badge on">OK</span>' ?></td></tr>
-        <tr><td>Парола</td><td><?= $cfg !== null ? '<span class="badge on">конфигурирана</span>' : '<span class="badge off">липсва</span>' ?></td></tr>
+        <tr><td>Парола</td><td><?= ($cfg !== null || ($me && (int)($me['id'] ?? 0) > 0)) ? '<span class="badge on">конфигурирана</span>' : '<span class="badge off">липсва</span>' ?></td></tr>
       </table>
     </div>
 
@@ -853,14 +1088,155 @@ function mj_admin_view_security(): void {
     mj_admin_footer();
 }
 
+function mj_admin_view_profile(): void {
+    mj_admin_header('profile', 'Профил на артиста');
+    $pdo = mj_db();
+    $p = ['name'=>'M&J Music','tagline'=>mj_setting('site_tagline','Two Souls. One Sound.'),'bio'=>'','email'=>mj_setting('contact_email',''),'website'=>'https://mjmusic.top/','youtube_url'=>'','spotify_url'=>'','apple_url'=>'','facebook_url'=>'','x_url'=>''];
+    if ($pdo) {
+        try { $row = $pdo->query("SELECT * FROM artist_profile WHERE id=1")->fetch(); if (is_array($row)) $p = array_merge($p,$row); } catch (Throwable $e) {}
+    }
+    ?>
+    <div class="card">
+      <h2>Artist / Band Profile (single)</h2>
+      <form method="post">
+        <?= mj_admin_csrf_field() ?>
+        <input type="hidden" name="action" value="save_profile">
+        <div class="grid g2">
+          <div><label>Име</label><input type="text" name="name" value="<?= h((string)$p['name']) ?>"></div>
+          <div><label>Tagline</label><input type="text" name="tagline" value="<?= h((string)$p['tagline']) ?>"></div>
+        </div>
+        <label>Bio</label><textarea name="bio" rows="5"><?= h((string)($p['bio'] ?? '')) ?></textarea>
+        <div class="grid g2">
+          <div><label>Email</label><input type="email" name="email" value="<?= h((string)($p['email'] ?? '')) ?>"></div>
+          <div><label>Website</label><input type="text" name="website" value="<?= h((string)($p['website'] ?? '')) ?>"></div>
+          <div><label>YouTube</label><input type="text" name="youtube_url" value="<?= h((string)($p['youtube_url'] ?? '')) ?>"></div>
+          <div><label>Spotify</label><input type="text" name="spotify_url" value="<?= h((string)($p['spotify_url'] ?? '')) ?>"></div>
+          <div><label>Apple Music</label><input type="text" name="apple_url" value="<?= h((string)($p['apple_url'] ?? '')) ?>"></div>
+          <div><label>Facebook</label><input type="text" name="facebook_url" value="<?= h((string)($p['facebook_url'] ?? '')) ?>"></div>
+          <div><label>X</label><input type="text" name="x_url" value="<?= h((string)($p['x_url'] ?? '')) ?>"></div>
+        </div>
+        <div class="row" style="margin-top:14px"><button class="btn primary" type="submit">Запази профила</button></div>
+      </form>
+    </div>
+    <?php
+    mj_admin_footer();
+}
+
+function mj_admin_view_audit(): void {
+    mj_admin_require_owner();
+    mj_admin_header('audit', 'Audit log');
+    $pdo = mj_db();
+    $rows = [];
+    if ($pdo) {
+        try { $rows = $pdo->query("SELECT id,created_at,username,action,entity_type,entity_id,ip,details_json FROM audit_log ORDER BY id DESC LIMIT 200")->fetchAll() ?: []; }
+        catch (Throwable $e) { $rows = []; }
+    }
+    ?>
+    <div class="card">
+      <h2>Последни действия</h2>
+      <table>
+        <thead><tr><th>Време</th><th>Потребител</th><th>Действие</th><th>Обект</th><th>IP</th><th>Детайли</th></tr></thead>
+        <tbody>
+        <?php foreach ($rows as $r): ?>
+          <tr>
+            <td class="muted small"><?= h((string)$r['created_at']) ?></td>
+            <td><?= h((string)($r['username'] ?? '')) ?></td>
+            <td><?= h((string)$r['action']) ?></td>
+            <td class="muted small"><?= h((string)($r['entity_type'] ?? '')) ?> <?= h((string)($r['entity_id'] ?? '')) ?></td>
+            <td class="muted small"><?= h((string)($r['ip'] ?? '')) ?></td>
+            <td class="muted small"><?= h((string)($r['details_json'] ?? '')) ?></td>
+          </tr>
+        <?php endforeach; ?>
+        <?php if (!$rows): ?><tr><td colspan="6" class="muted">Няма записи.</td></tr><?php endif; ?>
+        </tbody>
+      </table>
+    </div>
+    <?php
+    mj_admin_footer();
+}
+
+function mj_admin_view_users(): void {
+    mj_admin_require_owner();
+    mj_admin_header('users', 'Потребители');
+    $pdo = mj_db();
+    $users = [];
+    if ($pdo) {
+        try { $users = $pdo->query("SELECT id,username,display_name,role,is_active,created_at,last_login_at FROM users ORDER BY id ASC")->fetchAll() ?: []; }
+        catch (Throwable $e) { $users = []; }
+    }
+    ?>
+    <div class="card">
+      <h2>Потребители (Owner/Editor)</h2>
+      <table>
+        <thead><tr><th>ID</th><th>Потребител</th><th>Име</th><th>Роля</th><th>Статус</th><th>Последен вход</th><th>Действие</th></tr></thead>
+        <tbody>
+        <?php foreach ($users as $u): ?>
+          <tr>
+            <td><?= (int)$u['id'] ?></td>
+            <td><?= h((string)$u['username']) ?></td>
+            <td><?= h((string)($u['display_name'] ?? '')) ?></td>
+            <td><?= h((string)$u['role']) ?></td>
+            <td><?= ((int)$u['is_active']===1) ? '<span class="badge on">активен</span>' : '<span class="badge off">изключен</span>' ?></td>
+            <td class="muted small"><?= h((string)($u['last_login_at'] ?? '-')) ?></td>
+            <td>
+              <form method="post" style="display:inline">
+                <?= mj_admin_csrf_field() ?>
+                <input type="hidden" name="action" value="user_toggle">
+                <input type="hidden" name="user_id" value="<?= (int)$u['id'] ?>">
+                <input type="hidden" name="is_active" value="<?= ((int)$u['is_active']===1) ? 0 : 1 ?>">
+                <button class="btn ghost" type="submit"><?= ((int)$u['is_active']===1) ? 'Деактивирай' : 'Активирай' ?></button>
+              </form>
+            </td>
+          </tr>
+        <?php endforeach; ?>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h2>Нов потребител</h2>
+      <form method="post">
+        <?= mj_admin_csrf_field() ?>
+        <input type="hidden" name="action" value="user_create">
+        <div class="grid g2">
+          <div><label>Потребителско име</label><input type="text" name="username" required minlength="3" pattern="[a-zA-Z0-9._-]+"></div>
+          <div><label>Име за показване</label><input type="text" name="display_name"></div>
+          <div><label>Роля</label><select name="role"><option value="editor">editor</option><option value="owner">owner</option></select></div>
+          <div><label>Начална парола (мин. 12)</label><input type="password" name="password" required minlength="12" autocomplete="new-password"></div>
+        </div>
+        <div class="row" style="margin-top:14px"><button class="btn primary" type="submit">Създай</button></div>
+      </form>
+    </div>
+
+    <div class="card">
+      <h2>Смяна на парола на потребител</h2>
+      <form method="post">
+        <?= mj_admin_csrf_field() ?>
+        <input type="hidden" name="action" value="user_reset_password">
+        <div class="grid g3">
+          <div><label>User ID</label><input type="number" name="user_id" min="1" required></div>
+          <div><label>Нова парола</label><input type="password" name="password" minlength="12" required autocomplete="new-password"></div>
+          <div><label>Повтори</label><input type="password" name="password2" minlength="12" required autocomplete="new-password"></div>
+        </div>
+        <div class="row" style="margin-top:14px"><button class="btn" type="submit">Смени</button></div>
+      </form>
+      <p class="muted small" style="margin-top:10px">Само Owner може да управлява потребители.</p>
+    </div>
+    <?php
+    mj_admin_footer();
+}
+
 function mj_admin_render(string $view): void {
     switch ($view) {
+        case 'profile':   mj_admin_view_profile(); break;
         case 'songs':     mj_admin_view_songs(); break;
         case 'playlists': mj_admin_view_playlists(); break;
         case 'downloads': mj_admin_view_downloads(); break;
         case 'sync':      mj_admin_view_sync(); break;
         case 'settings':  mj_admin_view_settings(); break;
         case 'security':  mj_admin_view_security(); break;
+        case 'users':     mj_admin_view_users(); break;
+        case 'audit':     mj_admin_view_audit(); break;
         case 'dashboard':
         default:          mj_admin_view_dashboard(); break;
     }

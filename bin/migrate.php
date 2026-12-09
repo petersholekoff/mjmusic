@@ -39,6 +39,51 @@ $statements = [
         `updated_at` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
         PRIMARY KEY (`video_id`)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci",
+
+    "CREATE TABLE IF NOT EXISTS `users` (
+        `id` int unsigned NOT NULL AUTO_INCREMENT,
+        `username` varchar(64) NOT NULL,
+        `display_name` varchar(120) NOT NULL DEFAULT '',
+        `password_hash` varchar(255) NOT NULL,
+        `role` varchar(32) NOT NULL DEFAULT 'editor',
+        `is_active` tinyint(1) NOT NULL DEFAULT 1,
+        `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
+        `updated_at` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+        `last_login_at` timestamp NULL DEFAULT NULL,
+        PRIMARY KEY (`id`),
+        UNIQUE KEY `uq_users_username` (`username`)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci",
+
+    "CREATE TABLE IF NOT EXISTS `audit_log` (
+        `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+        `user_id` int unsigned DEFAULT NULL,
+        `username` varchar(64) DEFAULT NULL,
+        `action` varchar(64) NOT NULL,
+        `entity_type` varchar(64) DEFAULT NULL,
+        `entity_id` varchar(64) DEFAULT NULL,
+        `details_json` text DEFAULT NULL,
+        `ip` varchar(64) DEFAULT NULL,
+        `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
+        PRIMARY KEY (`id`),
+        KEY `idx_audit_created` (`created_at`),
+        KEY `idx_audit_action` (`action`)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci",
+
+    "CREATE TABLE IF NOT EXISTS `artist_profile` (
+        `id` tinyint unsigned NOT NULL,
+        `name` varchar(190) NOT NULL DEFAULT 'M&J Music',
+        `tagline` varchar(255) NOT NULL DEFAULT 'Two Souls. One Sound.',
+        `bio` mediumtext DEFAULT NULL,
+        `email` varchar(190) DEFAULT NULL,
+        `website` varchar(255) DEFAULT NULL,
+        `youtube_url` varchar(255) DEFAULT NULL,
+        `spotify_url` varchar(255) DEFAULT NULL,
+        `apple_url` varchar(255) DEFAULT NULL,
+        `facebook_url` varchar(255) DEFAULT NULL,
+        `x_url` varchar(255) DEFAULT NULL,
+        `updated_at` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+        PRIMARY KEY (`id`)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci",
 ];
 
 foreach ($statements as $sql) {
@@ -52,11 +97,41 @@ $defaults = [
     'contact_email' => '',
     'privacy_updated' => gmdate('Y-m-d'),
     'retention_days' => '365',
+    'site_name' => 'M&J Music',
 ];
 $stmt = $pdo->prepare("INSERT IGNORE INTO settings(`key`,`value`) VALUES(?,?)");
 foreach ($defaults as $k => $v) {
     $stmt->execute([$k, $v]);
     echo "setting: $k\n";
+}
+
+// Default artist profile (single-artist setup)
+$pdo->exec("INSERT IGNORE INTO artist_profile (id,name,tagline,bio,email,website,youtube_url,spotify_url,apple_url,facebook_url,x_url)
+    VALUES (1,'M&J Music','Two Souls. One Sound.','Independent music project by John Stalker and Milena Orchid.','', 'https://mjmusic.top/','https://www.youtube.com/channel/UCInamzHFs6RAjS1SJ88YGRA','https://open.spotify.com/artist/3CnxovPBxA8yipfRwlPmLt','https://music.apple.com/us/artist/mj-music/293278733','https://www.facebook.com/mjmusic.project','https://x.com/MJMusicproject')");
+echo "seed: artist_profile\n";
+
+// Bootstrap owner user: migrate legacy single-password config if present.
+$userCount = (int)$pdo->query("SELECT COUNT(*) FROM users")->fetchColumn();
+if ($userCount === 0) {
+    $hash = '';
+    $adminCfg = '/home/mjmusic/data/admin-config.php';
+    if (is_file($adminCfg)) {
+        $cfgA = @include $adminCfg;
+        if (is_array($cfgA) && !empty($cfgA['password_hash'])) $hash = (string)$cfgA['password_hash'];
+    }
+    if ($hash === '') {
+        // Clean install: generate random password, print once.
+        $plain = bin2hex(random_bytes(8));
+        $hash = password_hash($plain, PASSWORD_DEFAULT);
+        echo "BOOTSTRAP_ADMIN_PASSWORD={$plain}\n";
+    } else {
+        echo "bootstrap: migrated legacy admin-config password\n";
+    }
+    $st = $pdo->prepare("INSERT INTO users (username,display_name,password_hash,role,is_active) VALUES (?,?,?,?,1)");
+    $st->execute(['admin', 'Owner', $hash, 'owner']);
+    echo "seed: owner user (admin)\n";
+} else {
+    echo "users: exists\n";
 }
 
 // Ensure analytics aggregates stay indexed for range queries.

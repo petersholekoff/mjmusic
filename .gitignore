@@ -29,3 +29,6 @@ Thumbs.db
 # Local stats snapshots (no data in install package)
 data/site-stats.json
 data/download-stats.json
+
+# local artifacts
+dist/
