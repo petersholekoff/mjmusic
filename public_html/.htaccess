@@ -2,6 +2,7 @@ ErrorDocument 404 /404.php
 
 Options -Indexes
 DirectoryIndex index.php index.html
+DirectorySlash Off
 
 RewriteEngine On
 
@@ -28,8 +29,8 @@ RewriteCond %{THE_REQUEST} \s/+index\.php[\s?] [NC]
 RewriteRule ^index\.php$ / [R=301,L]
 
 # /downloads and /releases (with or without trailing slash)
-RewriteRule ^downloads/?$ downloads.php [R=301,L]
-RewriteRule ^releases/?$ releases.php [R=301,L]
+RewriteRule ^downloads/?$ downloads.php [L,QSA]
+RewriteRule ^releases/?$ releases.php [L,QSA]
 
 # /song.php?id=... -> /song/... (legacy id links)
 RewriteCond %{THE_REQUEST} \s/+song\.php\?id=([^&\s]+)\s [NC]
