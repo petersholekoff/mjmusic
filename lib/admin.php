@@ -601,14 +601,14 @@ function mj_admin_dispatch(): void {
         case 'save_profile':
             $pdo = mj_db();
             if (!$pdo) { mj_admin_flash('err','Няма DB.'); mj_admin_redirect('profile'); }
-            $fields = ['name','tagline','bio','email','website','youtube_url','spotify_url','apple_url','facebook_url','x_url'];
+            $fields = ['name','tagline','bio','about_text','email','website','youtube_url','spotify_url','apple_url','facebook_url','x_url'];
             $data = [];
             foreach ($fields as $f) $data[$f] = trim((string)($_POST[$f] ?? ''));
             try {
-                $st = $pdo->prepare("INSERT INTO artist_profile (id,name,tagline,bio,email,website,youtube_url,spotify_url,apple_url,facebook_url,x_url)
-                    VALUES (1,?,?,?,?,?,?,?,?,?,?)
-                    ON DUPLICATE KEY UPDATE name=VALUES(name),tagline=VALUES(tagline),bio=VALUES(bio),email=VALUES(email),website=VALUES(website),youtube_url=VALUES(youtube_url),spotify_url=VALUES(spotify_url),apple_url=VALUES(apple_url),facebook_url=VALUES(facebook_url),x_url=VALUES(x_url)");
-                $st->execute([$data['name'] ?: 'M&J Music',$data['tagline'],$data['bio'],$data['email'],$data['website'],$data['youtube_url'],$data['spotify_url'],$data['apple_url'],$data['facebook_url'],$data['x_url']]);
+                $st = $pdo->prepare("INSERT INTO artist_profile (id,name,tagline,bio,about_text,email,website,youtube_url,spotify_url,apple_url,facebook_url,x_url)
+                    VALUES (1,?,?,?,?,?,?,?,?,?,?,?)
+                    ON DUPLICATE KEY UPDATE name=VALUES(name),tagline=VALUES(tagline),bio=VALUES(bio),about_text=VALUES(about_text),email=VALUES(email),website=VALUES(website),youtube_url=VALUES(youtube_url),spotify_url=VALUES(spotify_url),apple_url=VALUES(apple_url),facebook_url=VALUES(facebook_url),x_url=VALUES(x_url)");
+                $st->execute([$data['name'] ?: 'M&J Music',$data['tagline'],$data['bio'],$data['about_text'],$data['email'],$data['website'],$data['youtube_url'],$data['spotify_url'],$data['apple_url'],$data['facebook_url'],$data['x_url']]);
                 mj_setting_set('site_tagline', $data['tagline']);
                 mj_setting_set('contact_email', $data['email']);
                 mj_audit('profile_save','artist_profile','1');
@@ -1292,7 +1292,9 @@ function mj_admin_view_profile(): void {
           <div><label>Име</label><input type="text" name="name" value="<?= h((string)$p['name']) ?>"></div>
           <div><label>Tagline</label><input type="text" name="tagline" value="<?= h((string)$p['tagline']) ?>"></div>
         </div>
-        <label>Bio</label><textarea name="bio" rows="5"><?= h((string)($p['bio'] ?? '')) ?></textarea>
+        <label>Bio (кратко)</label><textarea name="bio" rows="3"><?= h((string)($p['bio'] ?? '')) ?></textarea>
+        <label>About текст (home page, 4 абзаца / редове)</label><textarea name="about_text" rows="8"><?= h((string)($p['about_text'] ?? "")) ?></textarea>
+        <p class="muted small">Празен ред = нов параграф на началната страница.</p>
         <div class="grid g2">
           <div><label>Email</label><input type="email" name="email" value="<?= h((string)($p['email'] ?? '')) ?>"></div>
           <div><label>Website</label><input type="text" name="website" value="<?= h((string)($p['website'] ?? '')) ?>"></div>

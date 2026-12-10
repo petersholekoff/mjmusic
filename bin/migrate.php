@@ -74,6 +74,7 @@ $statements = [
         `name` varchar(190) NOT NULL DEFAULT 'M&J Music',
         `tagline` varchar(255) NOT NULL DEFAULT 'Two Souls. One Sound.',
         `bio` mediumtext DEFAULT NULL,
+        `about_text` mediumtext DEFAULT NULL,
         `email` varchar(190) DEFAULT NULL,
         `website` varchar(255) DEFAULT NULL,
         `youtube_url` varchar(255) DEFAULT NULL,
@@ -179,6 +180,12 @@ if ($userCount === 0) {
     echo "users: exists\n";
 }
 
+// artist_profile.about_text
+try {
+    $cols = $pdo->query("SHOW COLUMNS FROM artist_profile LIKE 'about_text'")->fetchAll();
+    if (!$cols) { $pdo->exec("ALTER TABLE artist_profile ADD COLUMN `about_text` mediumtext DEFAULT NULL AFTER `bio`"); echo "alter: artist_profile.about_text\n"; }
+} catch (Throwable $e) {}
+
 // users.email (optional, for password reset)
 try {
     $cols = $pdo->query("SHOW COLUMNS FROM users LIKE 'email'")->fetchAll();
@@ -201,6 +208,19 @@ try {
     $cols = $pdo->query("SHOW COLUMNS FROM play_log LIKE 'ip'")->fetchAll();
     if (!$cols) { $pdo->exec("ALTER TABLE play_log ADD COLUMN `ip` varchar(64) DEFAULT NULL AFTER `ip_anon`"); echo "alter: play_log.ip\n"; }
 } catch (Throwable $e) {}
+
+// city/region/location on logs
+foreach (['download_log','play_log'] as $tbl) {
+    try {
+        $cols = $pdo->query("SHOW COLUMNS FROM `$tbl` LIKE 'city'")->fetchAll();
+        if (!$cols) { $pdo->exec("ALTER TABLE `$tbl` ADD COLUMN `city` varchar(120) DEFAULT NULL AFTER `country`"); echo "alter: $tbl.city\n"; }
+    } catch (Throwable $e) {}
+    try {
+        $cols = $pdo->query("SHOW COLUMNS FROM `$tbl` LIKE 'region'")->fetchAll();
+        if (!$cols) { $pdo->exec("ALTER TABLE `$tbl` ADD COLUMN `region` varchar(120) DEFAULT NULL AFTER `city`"); echo "alter: $tbl.region\n"; }
+    } catch (Throwable $e) {}
+}
+
 
 // Ensure analytics aggregates stay indexed for range queries.
 try {

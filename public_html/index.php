@@ -245,17 +245,24 @@ footer{border-top:1px solid var(--line);padding:24px 0 4px;text-align:center;col
 </nav>
 </header>
 
+<?php $profile = function_exists('mj_artist_profile') ? mj_artist_profile() : []; $aboutText = trim((string)($profile['about_text'] ?? '')); $aboutParas = $aboutText !== '' ? preg_split("/\n\s*\n/", $aboutText) : []; ?>
 <section class="about" id="about">
   <div class="section-label">About us</div>
   <h2>Two creative minds.<br>One musical journey.</h2>
-  <p class="about-lead">M&amp;J Music is an independent music project created by John Stalker and Milena Orchid — partners in life and creative collaborators, united by their love of music.</p>
+  <p class="about-lead"><?= e(trim((string)($profile['bio'] ?? 'M&J Music is an independent music project created by John Stalker and Milena Orchid — partners in life and creative collaborators, united by their love of music.'))) ?></p>
   <div class="about-grid" style="grid-template-columns:1fr">
     <div class="about-card">
       <div class="about-accent"></div>
+      <?php if ($aboutParas): ?>
+        <?php foreach ($aboutParas as $i => $para): $para = trim((string)$para); if ($para === '') continue; $last = ($i === count($aboutParas)-1); ?>
+          <p style="<?= $last ? 'color:#ece7e8;font-weight:500;margin-top:6px' : '' ?>"><?= nl2br(e($para), false) ?></p>
+        <?php endforeach; ?>
+      <?php else: ?>
       <p>We explore sounds and stories without boundaries, moving freely across genres and following inspiration wherever it leads.</p>
       <p>We create what we love and share it with the world.</p>
       <p>Artificial intelligence is part of our creative process, helping us transform ideas into music. The inspiration, imagination, emotions and stories behind our songs are human.</p>
       <p style="color:#ece7e8;font-weight:500;margin-top:6px">Two souls. One sound.</p>
+      <?php endif; ?>
     </div>
   </div>
   <div class="artists" style="margin-top:28px">
