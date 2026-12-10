@@ -1196,6 +1196,7 @@ function mj_admin_view_settings(): void {
 
 function mj_admin_view_security(): void {
     mj_admin_header('security', 'Сигурност');
+    $pdo = mj_db();
     $cfg = mj_admin_config();
     $auth = (int)($_SESSION['mj_admin_auth'] ?? 0);
     $ip = (string)($_SESSION['mj_admin_ip'] ?? '');
