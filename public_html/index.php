@@ -227,9 +227,10 @@ footer{border-top:1px solid var(--line);padding:24px 0 4px;text-align:center;col
 <body>
 <main>
 <header class="hero">
+<?php $hero = function_exists('mj_hero_image') ? mj_hero_image() : ['src'=>'/mj-official-photo.jpg','srcset_jpg'=>'/mj-official-photo-900.jpg 900w, /mj-official-photo.jpg 1254w','srcset_webp'=>'/mj-official-photo-900.webp 900w, /mj-official-photo.webp 1254w','width'=>1254,'height'=>1044,'alt'=>'John Stalker and Milena Orchid — M&J Music']; ?>
 <picture>
-<source type="image/webp" srcset="/mj-official-photo-900.webp 900w, /mj-official-photo.webp 1254w" sizes="(max-width: 800px) 100vw, 760px">
-<img class="hero-photo" src="/mj-official-photo.jpg" srcset="/mj-official-photo-900.jpg 900w, /mj-official-photo.jpg 1254w" sizes="(max-width: 800px) 100vw, 760px" alt="John Stalker and Milena Orchid — M&amp;J Music" width="1254" height="1044" fetchpriority="high" decoding="async">
+<source type="image/webp" srcset="<?= e($hero['srcset_webp']) ?>" sizes="(max-width: 800px) 100vw, 760px">
+<img class="hero-photo" src="<?= e($hero['src']) ?>" srcset="<?= e($hero['srcset_jpg']) ?>" sizes="(max-width: 800px) 100vw, 760px" alt="<?= e($hero['alt']) ?>" width="<?= (int)$hero['width'] ?>" height="<?= (int)$hero['height'] ?>" fetchpriority="high" decoding="async">
 </picture>
 <div class="kicker">Independent Music Project</div>
 <h1>M&amp;J Music</h1>

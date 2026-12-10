@@ -124,7 +124,44 @@ function mj_anonymize_ip(string $ip): string {
 
 function mj_country_from_cf(): ?string {
     $c = strtoupper(trim((string)($_SERVER['HTTP_CF_IPCOUNTRY'] ?? '')));
-    return preg_match('/^[A-Z]{2}$/', $c) ? $c : null;
+    if (preg_match('/^[A-Z]{2}$/', $c) && $c !== 'XX') return $c;
+    // Fallback: Cloudflare trace (local fast) only when not on web request context? skip.
+    return null;
+}
+
+function mj_geo_country_for_ip(string $ip): ?string {
+    $ip = trim($ip);
+    if ($ip === '' || !filter_var($ip, FILTER_VALIDATE_IP)) return null;
+    if (mj_is_private_ip($ip)) return null;
+
+    // 1) local MaxMind mmdb if present
+    $mmdbPaths = [
+        '/usr/share/GeoIP/GeoLite2-Country.mmdb',
+        '/usr/share/GeoIP/Country.mmdb',
+        '/var/lib/GeoIP/GeoLite2-Country.mmdb',
+        '/usr/local/share/GeoIP/GeoLite2-Country.mmdb',
+    ];
+    foreach ($mmdbPaths as $mmdb) {
+        if (!is_file($mmdb)) continue;
+        // geoiplookup (geoip-bin) - IPv4 only
+        if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) && is_executable('/usr/bin/geoiplookup')) {
+            $out = @shell_exec('/usr/bin/geoiplookup ' . escapeshellarg($ip) . ' 2>/dev/null');
+            if (is_string($out) && preg_match('/:\s*([A-Z]{2}),/', $out, $m)) return $m[1];
+        }
+        // mmdblookup
+        if (is_executable('/usr/bin/mmdblookup')) {
+            $out = @shell_exec('/usr/bin/mmdblookup -f ' . escapeshellarg($mmdb) . ' -i ' . escapeshellarg($ip) . ' country iso_code 2>/dev/null');
+            if (is_string($out) && preg_match('/"([A-Z]{2})"/', $out, $m)) return $m[1];
+        }
+    }
+
+    // 2) Optional local geoip PHP extension
+    if (function_exists('geoip_country_code_by_name')) {
+        $cc = @geoip_country_code_by_name($ip);
+        if (is_string($cc) && preg_match('/^[A-Z]{2}$/', strtoupper($cc))) return strtoupper($cc);
+    }
+
+    return null;
 }
 
 /** Read a key/value site setting (cached per request). */
@@ -203,6 +240,32 @@ function mj_og_image_url(string $id, string $fallback = 'https://mjmusic.top/og-
         if (is_file($file)) return '/og/' . $clean . '.webp';
     }
     return $fallback;
+}
+
+/** Hero image metadata (configurable from admin). */
+function mj_hero_image(): array {
+    $w = (int)mj_setting('hero_w', '1254');
+    $h = (int)mj_setting('hero_h', '1044');
+    $w900 = (int)mj_setting('hero_w900', '900');
+    $h900 = (int)mj_setting('hero_h900', '749');
+    $alt = mj_setting('hero_alt', 'John Stalker and Milena Orchid — M&J Music');
+    $v = mj_setting('hero_updated', '');
+    $q = $v !== '' ? '?v=' . rawurlencode(substr($v, 0, 32)) : '';
+    $jpg = '/mj-official-photo.jpg' . $q;
+    $jpg900 = '/mj-official-photo-900.jpg' . $q;
+    $webp = '/mj-official-photo.webp' . $q;
+    $webp900 = '/mj-official-photo-900.webp' . $q;
+    // Fallback sanity
+    if ($w <= 0 || $h <= 0) { $w = 1254; $h = 1044; }
+    if ($w900 <= 0 || $h900 <= 0) { $w900 = 900; $h900 = 749; }
+    return [
+        'src' => $jpg,
+        'srcset_jpg' => $jpg900 . ' ' . $w900 . 'w, ' . $jpg . ' ' . $w . 'w',
+        'srcset_webp' => $webp900 . ' ' . $w900 . 'w, ' . $webp . ' ' . $w . 'w',
+        'width' => $w,
+        'height' => $h,
+        'alt' => $alt,
+    ];
 }
 
 /**
@@ -397,11 +460,30 @@ function mj_download_count(string $videoId): int {
 function mj_download_increment(string $videoId): void {
     if (!mj_hit_allowed('download', $videoId, 30)) return;
     $pdo = mj_db();
+    $ipRaw = mj_client_ip();
+    $country = mj_country_from_cf();
+    if ($country === null) $country = mj_geo_country_for_ip($ipRaw);
+    $ua = substr((string)($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 255);
+    $ref = trim((string)($_SERVER['HTTP_REFERER'] ?? ''));
+    $refHost = '';
+    if ($ref !== '') { $h = parse_url($ref, PHP_URL_HOST); $refHost = is_string($h) ? strtolower($h) : ''; }
     if ($pdo) {
         try {
             $stmt = $pdo->prepare("INSERT INTO download_counts(video_id,downloads) VALUES(?,1)
                 ON DUPLICATE KEY UPDATE downloads = downloads + 1");
             $stmt->execute([$videoId]);
+            try {
+                $log = $pdo->prepare("INSERT INTO download_log (video_id,day,country,ip_anon,referrer,ip_hash,ua) VALUES (?,?,?,?,?,?,?)");
+                $log->execute([
+                    $videoId,
+                    gmdate('Y-m-d'),
+                    $country,
+                    mj_anonymize_ip($ipRaw),
+                    $refHost !== '' ? substr($refHost,0,255) : null,
+                    $ipRaw !== '' ? hash('sha256', $ipRaw . '|' . gmdate('Y-m-d')) : null,
+                    $ua !== '' ? $ua : null,
+                ]);
+            } catch (Throwable $e) { /* log table may not exist yet */ }
             return;
         } catch (Throwable $e) { /* fallback */ }
     }

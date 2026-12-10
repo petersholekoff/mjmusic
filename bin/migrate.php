@@ -84,6 +84,34 @@ $statements = [
         `updated_at` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
         PRIMARY KEY (`id`)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci",
+
+    "CREATE TABLE IF NOT EXISTS `password_resets` (
+        `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+        `user_id` int unsigned NOT NULL,
+        `token_hash` char(64) NOT NULL,
+        `expires_at` datetime NOT NULL,
+        `used_at` datetime DEFAULT NULL,
+        `ip` varchar(64) DEFAULT NULL,
+        `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
+        PRIMARY KEY (`id`),
+        KEY `idx_pr_user` (`user_id`),
+        KEY `idx_pr_token` (`token_hash`)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci",
+
+    "CREATE TABLE IF NOT EXISTS `download_log` (
+        `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+        `video_id` varchar(64) NOT NULL,
+        `day` date NOT NULL,
+        `country` char(2) DEFAULT NULL,
+        `referrer` varchar(255) DEFAULT NULL,
+        `ip_hash` char(64) DEFAULT NULL,
+        `ua` varchar(255) DEFAULT NULL,
+        `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
+        PRIMARY KEY (`id`),
+        KEY `idx_dl_day` (`day`),
+        KEY `idx_dl_video` (`video_id`),
+        KEY `idx_dl_country` (`country`)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci",
 ];
 
 foreach ($statements as $sql) {
@@ -133,6 +161,18 @@ if ($userCount === 0) {
 } else {
     echo "users: exists\n";
 }
+
+// users.email (optional, for password reset)
+try {
+    $cols = $pdo->query("SHOW COLUMNS FROM users LIKE 'email'")->fetchAll();
+    if (!$cols) { $pdo->exec("ALTER TABLE users ADD COLUMN `email` varchar(190) DEFAULT NULL AFTER `display_name`"); echo "alter: users.email\n"; }
+} catch (Throwable $e) { /* ignore */ }
+
+// download_log.ip_anon
+try {
+    $cols = $pdo->query("SHOW COLUMNS FROM download_log LIKE 'ip_anon'")->fetchAll();
+    if (!$cols) { $pdo->exec("ALTER TABLE download_log ADD COLUMN `ip_anon` varchar(64) DEFAULT NULL AFTER `country`"); echo "alter: download_log.ip_anon\n"; }
+} catch (Throwable $e) {}
 
 // Ensure analytics aggregates stay indexed for range queries.
 try {

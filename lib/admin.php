@@ -215,6 +215,80 @@ function mj_audit(string $action, ?string $entityType = null, ?string $entityId 
     } catch (Throwable $e) { /* ignore */ }
 }
 
+/* -------------------------------------------------------------------------
+ * Password reset (forgot password)
+ * ---------------------------------------------------------------------- */
+
+function mj_password_reset_create(string $username): array {
+    $pdo = mj_db();
+    if (!$pdo) return ['ok'=>false,'msg'=>'Няма DB връзка.'];
+    $username = trim($username);
+    $u = mj_admin_user_by_username($username);
+    if (!$u || (int)($u['is_active'] ?? 0) !== 1) {
+        // Don't reveal whether user exists.
+        return ['ok'=>true,'msg'=>'Ако акаунтът съществува, ще бъде генериран линк за смяна на парола.','link'=>null];
+    }
+    $token = bin2hex(random_bytes(32));
+    $hash = hash('sha256', $token);
+    $expires = gmdate('Y-m-d H:i:s', time() + 1800); // 30 min
+    try {
+        $st = $pdo->prepare("INSERT INTO password_resets (user_id, token_hash, expires_at, ip) VALUES (?,?,?,?)");
+        $st->execute([(int)$u['id'], $hash, $expires, (string)($_SERVER['REMOTE_ADDR'] ?? '')]);
+    } catch (Throwable $e) {
+        return ['ok'=>false,'msg'=>'Грешка при създаване на reset token.'];
+    }
+    $base = 'https://mjmusic.top';
+    $host = (string)($_SERVER['HTTP_HOST'] ?? '');
+    $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https') ? 'https' : 'http';
+    if ($host !== '') $base = $scheme . '://' . $host;
+    $link = $base . '/badmin.php?view=reset&token=' . rawurlencode($token);
+
+    // Save locally (protected) so owner can recover from server even without mail.
+    @file_put_contents('/home/mjmusic/data/last-reset-link.txt', $link . "\nuser=" . $username . "\nexpires=" . $expires . "Z\n", LOCK_EX);
+    @chmod('/home/mjmusic/data/last-reset-link.txt', 0600);
+
+    $email = trim((string)($u['email'] ?? ''));
+    $sent = false;
+    if ($email !== '' && filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        $subj = 'M&J Music admin password reset';
+        $body = "Password reset link (valid 30 min):\n" . $link . "\n\nIf you did not request this, ignore this message.";
+        $headers = "Content-Type: text/plain; charset=UTF-8\r\nFrom: no-reply@" . preg_replace('/[^a-z0-9.-]/i','', $host ?: 'mjmusic.top');
+        $sent = @mail($email, $subj, $body, $headers);
+    }
+
+    mj_audit('password_reset_request','user',(string)$u['username'],['email_sent'=>$sent]);
+    return ['ok'=>true,'msg'=>'Ако акаунтът съществува, линк за смяна на парола е генериран.','link'=>$link,'sent'=>$sent,'username'=>$username];
+}
+
+function mj_password_reset_consume(string $token, string $newPassword): array {
+    $pdo = mj_db();
+    if (!$pdo) return ['ok'=>false,'msg'=>'Няма DB връзка.'];
+    $token = trim($token);
+    if ($token === '' || strlen($token) < 32) return ['ok'=>false,'msg'=>'Невалиден или изтекъл линк.'];
+    $hash = hash('sha256', $token);
+    try {
+        $st = $pdo->prepare("SELECT pr.id, pr.user_id, pr.expires_at, pr.used_at, u.username, u.is_active FROM password_resets pr JOIN users u ON u.id=pr.user_id WHERE pr.token_hash=? LIMIT 1");
+        $st->execute([$hash]);
+        $row = $st->fetch();
+        if (!is_array($row)) return ['ok'=>false,'msg'=>'Невалиден или изтекъл линк.'];
+        if (!empty($row['used_at'])) return ['ok'=>false,'msg'=>'Този линк вече е използван.'];
+        if (strtotime((string)$row['expires_at'] . ' UTC') < time()) return ['ok'=>false,'msg'=>'Линкът е изтекъл.'];
+        if ((int)($row['is_active'] ?? 0) !== 1) return ['ok'=>false,'msg'=>'Акаунтът е деактивиран.'];
+        $pwHash = password_hash($newPassword, PASSWORD_DEFAULT);
+        $pdo->beginTransaction();
+        $up = $pdo->prepare("UPDATE users SET password_hash=? WHERE id=?");
+        $up->execute([$pwHash, (int)$row['user_id']]);
+        $mk = $pdo->prepare("UPDATE password_resets SET used_at=NOW() WHERE id=?");
+        $mk->execute([(int)$row['id']]);
+        $pdo->commit();
+        mj_audit('password_reset_done','user',(string)$row['username']);
+        return ['ok'=>true,'msg'=>'Паролата е сменена. Влез с новата парола.'];
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        return ['ok'=>false,'msg'=>'Грешка при смяна на паролата.'];
+    }
+}
+
 function mj_admin_csrf(): string {
     if (empty($_SESSION['mj_csrf'])) $_SESSION['mj_csrf'] = bin2hex(random_bytes(24));
     return (string)$_SESSION['mj_csrf'];
@@ -331,6 +405,31 @@ function mj_admin_dispatch(): void {
 
     $action = (string)($_POST['action'] ?? '');
 
+
+    if ($action === 'forgot_password') {
+        $left = mj_admin_locked_for();
+        if ($left > 0) { mj_admin_flash('err', 'Изчакай ' . (int)ceil($left/60) . ' мин.'); mj_admin_redirect('forgot'); }
+        $username = trim((string)($_POST['username'] ?? 'admin'));
+        if ($username === '') $username = 'admin';
+        $res = mj_password_reset_create($username);
+        if (!empty($res['link'])) {
+            // Show link once (safe fallback when no mail transport). Also saved server-side.
+            $_SESSION['mj_reset_link_once'] = (string)$res['link'];
+        }
+        mj_admin_flash($res['ok'] ? 'ok' : 'err', (string)$res['msg'] . (!empty($res['sent']) ? ' (изпратен е и имейл)' : ''));
+        mj_admin_redirect('forgot');
+    }
+
+    if ($action === 'reset_password') {
+        $token = (string)($_POST['token'] ?? '');
+        $new = (string)($_POST['new'] ?? '');
+        $new2 = (string)($_POST['new2'] ?? '');
+        if (strlen($new) < 12) { mj_admin_flash('err','Новата парола трябва да е поне 12 символа.'); mj_admin_redirect('reset', ['token'=>$token]); }
+        if ($new !== $new2) { mj_admin_flash('err','Паролите не съвпадат.'); mj_admin_redirect('reset', ['token'=>$token]); }
+        $res = mj_password_reset_consume($token, $new);
+        mj_admin_flash($res['ok'] ? 'ok':'err', (string)$res['msg']);
+        mj_admin_redirect($res['ok'] ? 'login' : 'reset', $res['ok'] ? [] : ['token'=>$token]);
+    }
     if ($action === 'login') {
         if (mj_admin_is_authed()) mj_admin_redirect('dashboard');
         $left = mj_admin_locked_for();
@@ -517,6 +616,72 @@ function mj_admin_dispatch(): void {
             } catch (Throwable $e) { mj_admin_flash('err','Грешка при запис: '.$e->getMessage()); }
             mj_admin_redirect('profile');
 
+        case 'upload_hero':
+            $f = $_FILES['hero'] ?? null;
+            if (!is_array($f) || (int)($f['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_NO_FILE) {
+                mj_admin_flash('err','Няма избран файл.'); mj_admin_redirect('profile');
+            }
+            $err = (int)($f['error'] ?? UPLOAD_ERR_OK);
+            if ($err !== UPLOAD_ERR_OK) { mj_admin_flash('err','Грешка при качване (код '.$err.').'); mj_admin_redirect('profile'); }
+            $tmp = (string)($f['tmp_name'] ?? '');
+            $size = (int)($f['size'] ?? 0);
+            if ($size <= 0 || $size > 8*1024*1024) { mj_admin_flash('err','Невалиден размер (макс 8 MB).'); mj_admin_redirect('profile'); }
+            if (!is_uploaded_file($tmp)) { mj_admin_flash('err','Невалиден upload.'); mj_admin_redirect('profile'); }
+            $info = @getimagesize($tmp);
+            $mime = (string)($info['mime'] ?? '');
+            if (!in_array($mime, ['image/jpeg','image/png','image/webp'], true)) { mj_admin_flash('err','Разрешени формати: JPG, PNG, WebP.'); mj_admin_redirect('profile'); }
+            $src = null;
+            switch ($mime) {
+                case 'image/jpeg': $src = @imagecreatefromjpeg($tmp); break;
+                case 'image/png': $src = @imagecreatefrompng($tmp); if ($src) { imagepalettetotruecolor($src); imagealphablending($src,true); imagesavealpha($src,true); } break;
+                case 'image/webp': $src = @imagecreatefromwebp($tmp); break;
+            }
+            if (!$src) { mj_admin_flash('err','Неуспешно четене на изображението.'); mj_admin_redirect('profile'); }
+            $sw = imagesx($src); $sh = imagesy($src);
+            if ($sw < 200 || $sh < 200) { imagedestroy($src); mj_admin_flash('err','Изображението е твърде малко.'); mj_admin_redirect('profile'); }
+
+            $make = function($dstW, $dstH, $jpgPath, $webpPath) use ($src, $sw, $sh) {
+                $dst = imagecreatetruecolor($dstW, $dstH);
+                // fill white for jpg transparency safety
+                $white = imagecolorallocate($dst, 255,255,255);
+                imagefilledrectangle($dst,0,0,$dstW,$dstH,$white);
+                imagecopyresampled($dst, $src, 0,0,0,0, $dstW,$dstH, $sw,$sh);
+                imagejpeg($dst, $jpgPath, 88);
+                imagewebp($dst, $webpPath, 84);
+                imagedestroy($dst);
+            };
+
+            $dir = '/home/mjmusic/public_html';
+            // full size: limit width to 1600, keep aspect
+            $fullW = min(1600, $sw);
+            $fullH = (int)max(1, round($sh * ($fullW / $sw)));
+            // 900px variant
+            $w900 = min(900, $fullW);
+            $h900 = (int)max(1, round($sh * ($w900 / $sw)));
+
+            $ok1 = $ok2 = $ok3 = $ok4 = false;
+            // save
+            $tmpFullJ = $dir.'/mj-official-photo.jpg.tmp';
+            $tmpFullW = $dir.'/mj-official-photo.webp.tmp';
+            $tmp900J  = $dir.'/mj-official-photo-900.jpg.tmp';
+            $tmp900W  = $dir.'/mj-official-photo-900.webp.tmp';
+            $make($fullW,$fullH,$tmpFullJ,$tmpFullW);
+            $make($w900,$h900,$tmp900J,$tmp900W);
+            imagedestroy($src);
+            foreach ([[$tmpFullJ,$dir.'/mj-official-photo.jpg'],[$tmpFullW,$dir.'/mj-official-photo.webp'],[$tmp900J,$dir.'/mj-official-photo-900.jpg'],[$tmp900W,$dir.'/mj-official-photo-900.webp']] as $pair) {
+                @rename($pair[0], $pair[1]);
+            }
+            mj_setting_set('hero_w', (string)$fullW);
+            mj_setting_set('hero_h', (string)$fullH);
+            mj_setting_set('hero_w900', (string)$w900);
+            mj_setting_set('hero_h900', (string)$h900);
+            mj_setting_set('hero_updated', gmdate('c'));
+            $alt = trim((string)($_POST['hero_alt'] ?? ''));
+            if ($alt !== '') mj_setting_set('hero_alt', $alt);
+            mj_audit('hero_upload','media','hero',['w'=>$fullW,'h'=>$fullH]);
+            mj_admin_flash('ok','Hero снимката е обновена.');
+            mj_admin_redirect('profile');
+
         case 'prune_stats':
             $days = max(30, min(3650, (int)($_POST['days'] ?? 365)));
             $pdo = mj_db();
@@ -616,6 +781,7 @@ function mj_admin_dispatch(): void {
 function mj_admin_nav(): array {
     $nav = [
         'dashboard' => 'Табло',
+        'stats'     => 'Статистики',
         'profile'   => 'Профил',
         'songs'     => 'Песни',
         'playlists' => 'Плейлисти',
@@ -747,7 +913,65 @@ function mj_admin_view_login(): void {
           <input type="text" id="username" name="username" value="admin" required autocomplete="username" autofocus>
           <label for="password">Парола</label>
           <input type="password" id="password" name="password" required autocomplete="current-password">
-          <div class="row" style="margin-top:14px"><button class="btn primary" type="submit">Влез</button></div>
+          <div class="row" style="margin-top:14px;justify-content:space-between">
+            <button class="btn primary" type="submit">Влез</button>
+            <a class="btn ghost" href="<?= h(mj_admin_url('forgot')) ?>">Забравена парола</a>
+          </div>
+        </form>
+      </div>
+    </div>
+    <?php
+    mj_admin_footer();
+}
+
+function mj_admin_view_forgot(): void {
+    mj_admin_header('login', 'Забравена парола');
+    $link = (string)($_SESSION['mj_reset_link_once'] ?? '');
+    unset($_SESSION['mj_reset_link_once']);
+    ?>
+    <div class="login">
+      <div class="card">
+        <h2>Забравена парола</h2>
+        <p class="muted">Въведи потребителско име. Ще се генерира линк за смяна (валиден 30 мин). Ако има конфигуриран имейл и mail transport, ще се изпрати и по имейл.</p>
+        <?php if ($link !== ''): ?>
+          <div class="flash ok">Линк за смяна (пази го):<br><code style="word-break:break-all"><?= h($link) ?></code></div>
+        <?php endif; ?>
+        <form method="post">
+          <?= mj_admin_csrf_field() ?>
+          <input type="hidden" name="action" value="forgot_password">
+          <label>Потребител</label>
+          <input type="text" name="username" value="admin" required autocomplete="username">
+          <div class="row" style="margin-top:14px;justify-content:space-between">
+            <button class="btn primary" type="submit">Генерирай линк</button>
+            <a class="btn ghost" href="<?= h(mj_admin_url('login')) ?>">Назад</a>
+          </div>
+        </form>
+        <p class="muted small" style="margin-top:12px">Линкът се записва и в <code>data/last-reset-link.txt</code> (само на сървъра).</p>
+      </div>
+    </div>
+    <?php
+    mj_admin_footer();
+}
+
+function mj_admin_view_reset(): void {
+    mj_admin_header('login', 'Нова парола');
+    $token = (string)($_GET['token'] ?? '');
+    ?>
+    <div class="login">
+      <div class="card">
+        <h2>Нова парола</h2>
+        <form method="post">
+          <?= mj_admin_csrf_field() ?>
+          <input type="hidden" name="action" value="reset_password">
+          <input type="hidden" name="token" value="<?= h($token) ?>">
+          <label>Нова парола (мин. 12)</label>
+          <input type="password" name="new" required minlength="12" autocomplete="new-password">
+          <label>Повтори</label>
+          <input type="password" name="new2" required minlength="12" autocomplete="new-password">
+          <div class="row" style="margin-top:14px;justify-content:space-between">
+            <button class="btn primary" type="submit">Смени паролата</button>
+            <a class="btn ghost" href="<?= h(mj_admin_url('login')) ?>">Вход</a>
+          </div>
         </form>
       </div>
     </div>
@@ -1118,6 +1342,25 @@ function mj_admin_view_profile(): void {
         <div class="row" style="margin-top:14px"><button class="btn primary" type="submit">Запази профила</button></div>
       </form>
     </div>
+
+    <div class="card">
+      <h2>Hero снимка (начална страница)</h2>
+      <?php $hero = function_exists('mj_hero_image') ? mj_hero_image() : []; ?>
+      <?php if (!empty($hero['src'])): ?>
+        <p class="muted small">Текуща: <code><?= h((string)$hero['src']) ?></code> (<?= (int)($hero['width']??0) ?>×<?= (int)($hero['height']??0) ?>)</p>
+        <img src="<?= h((string)$hero['src']) ?>" alt="" style="max-width:320px;width:100%;height:auto;border-radius:10px;border:1px solid #333;margin:8px 0 12px">
+      <?php endif; ?>
+      <form method="post" enctype="multipart/form-data">
+        <?= mj_admin_csrf_field() ?>
+        <input type="hidden" name="action" value="upload_hero">
+        <label>Нов файл (JPG/PNG/WebP, макс 8 MB)</label>
+        <input type="file" name="hero" accept="image/jpeg,image/png,image/webp" required>
+        <label>Alt текст</label>
+        <input type="text" name="hero_alt" value="<?= h((string)mj_setting('hero_alt','John Stalker and Milena Orchid — M&J Music')) ?>">
+        <div class="row" style="margin-top:14px"><button class="btn primary" type="submit">Качи hero снимка</button></div>
+      </form>
+      <p class="muted small" style="margin-top:10px">Снимката се записва като <code>public_html/mj-official-photo*.jpg/webp</code> и се показва веднага на home.</p>
+    </div>
     <?php
     mj_admin_footer();
 }
@@ -1127,11 +1370,28 @@ function mj_admin_view_audit(): void {
     mj_admin_header('audit', 'Audit log');
     $pdo = mj_db();
     $rows = [];
+    $byUser = [];
+    $byAction = [];
     if ($pdo) {
-        try { $rows = $pdo->query("SELECT id,created_at,username,action,entity_type,entity_id,ip,details_json FROM audit_log ORDER BY id DESC LIMIT 200")->fetchAll() ?: []; }
-        catch (Throwable $e) { $rows = []; }
+        try { $rows = $pdo->query("SELECT id,created_at,username,action,entity_type,entity_id,ip,details_json FROM audit_log ORDER BY id DESC LIMIT 200")->fetchAll() ?: []; } catch (Throwable $e) { $rows = []; }
+        try { $byUser = $pdo->query("SELECT COALESCE(username,'(unknown)') as username, COUNT(*) c, MAX(created_at) last_at FROM audit_log GROUP BY username ORDER BY c DESC LIMIT 50")->fetchAll() ?: []; } catch (Throwable $e) {}
+        try { $byAction = $pdo->query("SELECT action, COUNT(*) c FROM audit_log GROUP BY action ORDER BY c DESC LIMIT 50")->fetchAll() ?: []; } catch (Throwable $e) {}
     }
     ?>
+    <div class="grid g2">
+      <div class="card"><h2>Кой какво е правил</h2>
+        <table><thead><tr><th>Потребител</th><th>Действия</th><th>Последно</th></tr></thead><tbody>
+        <?php foreach ($byUser as $r): ?><tr><td><?= h((string)$r['username']) ?></td><td><?= (int)$r['c'] ?></td><td class="muted small"><?= h((string)$r['last_at']) ?></td></tr><?php endforeach; ?>
+        <?php if (!$byUser): ?><tr><td colspan="3" class="muted">Няма записи.</td></tr><?php endif; ?>
+        </tbody></table>
+      </div>
+      <div class="card"><h2>По тип действие</h2>
+        <table><thead><tr><th>Action</th><th>Брой</th></tr></thead><tbody>
+        <?php foreach ($byAction as $r): ?><tr><td><?= h((string)$r['action']) ?></td><td><?= (int)$r['c'] ?></td></tr><?php endforeach; ?>
+        <?php if (!$byAction): ?><tr><td colspan="2" class="muted">Няма записи.</td></tr><?php endif; ?>
+        </tbody></table>
+      </div>
+    </div>
     <div class="card">
       <h2>Последни действия</h2>
       <table>
@@ -1150,6 +1410,83 @@ function mj_admin_view_audit(): void {
         <?php if (!$rows): ?><tr><td colspan="6" class="muted">Няма записи.</td></tr><?php endif; ?>
         </tbody>
       </table>
+    </div>
+    <?php
+    mj_admin_footer();
+}
+
+function mj_admin_view_stats(): void {
+    mj_admin_header('stats', 'Статистики');
+    $pdo = mj_db();
+    $days = max(1, min(365, (int)($_GET['days'] ?? 30)));
+    $since = gmdate('Y-m-d', strtotime('-' . ($days-1) . ' days'));
+    $sum = function_exists('mj_stats_summary') ? mj_stats_summary() : [];
+    $topSongs = []; $byCountry = []; $recent = []; $refRows = []; $totals = ['downloads'=>0,'plays'=>0];
+    if ($pdo) {
+        try { $totals['downloads'] = (int)$pdo->query("SELECT COALESCE(SUM(downloads),0) FROM download_counts")->fetchColumn(); } catch (Throwable $e) {}
+        try { $totals['plays'] = (int)$pdo->query("SELECT COALESCE(SUM(plays),0) FROM play_counts")->fetchColumn(); } catch (Throwable $e) {}
+        try {
+            $st=$pdo->prepare("SELECT dl.video_id, COALESCE(s.title, dl.video_id) title, COUNT(*) c FROM download_log dl LEFT JOIN songs s ON s.video_id=dl.video_id WHERE dl.day>=? GROUP BY dl.video_id, title ORDER BY c DESC LIMIT 20");
+            $st->execute([$since]); $topSongs=$st->fetchAll() ?: [];
+        } catch (Throwable $e) {
+            // fallback: totals from download_counts
+            try { $topSongs = $pdo->query("SELECT dc.video_id, COALESCE(s.title, dc.video_id) title, dc.downloads c FROM download_counts dc LEFT JOIN songs s ON s.video_id=dc.video_id ORDER BY dc.downloads DESC LIMIT 20")->fetchAll() ?: []; } catch (Throwable $e2) {}
+        }
+        try {
+            $st=$pdo->prepare("SELECT COALESCE(country,'ZZ') country, COUNT(*) c FROM download_log WHERE day>=? GROUP BY country ORDER BY c DESC LIMIT 30");
+            $st->execute([$since]); $byCountry=$st->fetchAll() ?: [];
+        } catch (Throwable $e) {}
+        try {
+            $st=$pdo->prepare("SELECT dl.created_at, dl.video_id, COALESCE(s.title,dl.video_id) title, dl.country, dl.ip_anon, dl.referrer FROM download_log dl LEFT JOIN songs s ON s.video_id=dl.video_id ORDER BY dl.id DESC LIMIT 100");
+            $st->execute(); $recent=$st->fetchAll() ?: [];
+        } catch (Throwable $e) {}
+        try {
+            $st=$pdo->prepare("SELECT referrer_domain, SUM(views) views FROM referrer_daily WHERE day>=? GROUP BY referrer_domain ORDER BY views DESC LIMIT 20");
+            $st->execute([$since]); $refRows=$st->fetchAll() ?: [];
+        } catch (Throwable $e) {}
+    }
+    $countryNames = ['BG'=>'Bulgaria','US'=>'United States','DE'=>'Germany','GB'=>'United Kingdom','FR'=>'France','NL'=>'Netherlands','ES'=>'Spain','IT'=>'Italy','RO'=>'Romania','GR'=>'Greece','TR'=>'Turkey','CA'=>'Canada','UA'=>'Ukraine','RU'=>'Russia','MK'=>'North Macedonia','RS'=>'Serbia','ZZ'=>'Unknown'];
+    ?>
+    <div class="row" style="margin-bottom:10px">
+      <span class="muted">Период:</span>
+      <?php foreach ([7,30,90,365] as $d): ?><a class="btn <?= $days===$d?'primary':'ghost' ?>" href="<?= h(mj_admin_url('stats',['days'=>$d])) ?>"><?= $d ?> дни</a><?php endforeach; ?>
+    </div>
+    <div class="grid g4">
+      <div class="kpi"><span>Общо гледания</span><b><?= (int)($sum['total_views'] ?? 0) ?></b><small class="muted">всички страници</small></div>
+      <div class="kpi"><span>Днес</span><b><?= (int)($sum['today_views'] ?? 0) ?></b><small class="muted"><?= (int)($sum['today_unique'] ?? 0) ?> уникални</small></div>
+      <div class="kpi"><span>Общо сваляния</span><b><?= (int)$totals['downloads'] ?></b><small class="muted">MP3</small></div>
+      <div class="kpi"><span>Общо plays</span><b><?= (int)$totals['plays'] ?></b><small class="muted">вграден плеър</small></div>
+    </div>
+
+    <div class="grid g2" style="margin-top:14px">
+      <div class="card"><h2>Кои песни се свалят (<?= $days ?> дни)</h2>
+        <table><thead><tr><th>Песен</th><th>Сваляния</th></tr></thead><tbody>
+        <?php foreach ($topSongs as $r): ?><tr><td><?= h((string)$r['title']) ?><div class="muted small"><?= h((string)$r['video_id']) ?></div></td><td><b><?= (int)$r['c'] ?></b></td></tr><?php endforeach; ?>
+        <?php if (!$topSongs): ?><tr><td colspan="2" class="muted">Няма данни още. (логът започва да се пълни от сега)</td></tr><?php endif; ?>
+        </tbody></table>
+      </div>
+      <div class="card"><h2>Откъде (GeoIP/държава, <?= $days ?> дни)</h2>
+        <table><thead><tr><th>Държава</th><th>Сваляния</th></tr></thead><tbody>
+        <?php foreach ($byCountry as $r): $cc=strtoupper((string)$r['country']); $name=$countryNames[$cc] ?? $cc; ?><tr><td><?= h($name) ?> <span class="muted small">(<?= h($cc) ?>)</span></td><td><b><?= (int)$r['c'] ?></b></td></tr><?php endforeach; ?>
+        <?php if (!$byCountry): ?><tr><td colspan="2" class="muted">Няма GeoIP данни още.</td></tr><?php endif; ?>
+        </tbody></table>
+        <p class="muted small" style="margin-top:10px">Държавата се взима от Cloudflare header (`CF-IPCountry`) или локален GeoIP (ако е наличен). IP се пази анонимизирано.</p>
+      </div>
+    </div>
+
+    <div class="grid g2" style="margin-top:14px">
+      <div class="card"><h2>Топ referrers (<?= $days ?> дни)</h2>
+        <table><thead><tr><th>Source</th><th>Views</th></tr></thead><tbody>
+        <?php foreach ($refRows as $r): ?><tr><td><?= h((string)$r['referrer_domain']) ?></td><td><?= (int)$r['views'] ?></td></tr><?php endforeach; ?>
+        <?php if (!$refRows): ?><tr><td colspan="2" class="muted">Няма данни.</td></tr><?php endif; ?>
+        </tbody></table>
+      </div>
+      <div class="card"><h2>Последни сваляния</h2>
+        <table><thead><tr><th>Време</th><th>Песен</th><th>Държава</th><th>IP (anon)</th></tr></thead><tbody>
+        <?php foreach ($recent as $r): ?><tr><td class="muted small"><?= h((string)$r['created_at']) ?></td><td><?= h((string)$r['title']) ?></td><td><?= h((string)($r['country'] ?? '-')) ?></td><td class="muted small"><?= h((string)($r['ip_anon'] ?? '-')) ?></td></tr><?php endforeach; ?>
+        <?php if (!$recent): ?><tr><td colspan="4" class="muted">Няма логове още.</td></tr><?php endif; ?>
+        </tbody></table>
+      </div>
     </div>
     <?php
     mj_admin_footer();
@@ -1228,6 +1565,7 @@ function mj_admin_view_users(): void {
 
 function mj_admin_render(string $view): void {
     switch ($view) {
+        case 'stats':     mj_admin_view_stats(); break;
         case 'profile':   mj_admin_view_profile(); break;
         case 'songs':     mj_admin_view_songs(); break;
         case 'playlists': mj_admin_view_playlists(); break;

@@ -11,6 +11,9 @@ mj_admin_start_session();
 mj_admin_dispatch();
 
 if (!mj_admin_enforce_session()) {
+    $view = preg_replace('/[^a-z]/', '', (string)($_GET['view'] ?? 'login'));
+    if ($view === 'forgot') { mj_admin_view_forgot(); exit; }
+    if ($view === 'reset')  { mj_admin_view_reset(); exit; }
     mj_admin_view_login();
     exit;
 }
