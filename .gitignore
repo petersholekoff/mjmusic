@@ -32,3 +32,4 @@ data/download-stats.json
 
 # local artifacts
 dist/
+data/last-reset-link.txt

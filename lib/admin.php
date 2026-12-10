@@ -717,58 +717,6 @@ function mj_admin_dispatch(): void {
             }
             mj_admin_redirect('downloads');
 
-        case 'user_create':
-            mj_admin_require_owner();
-            $username = preg_replace('/[^a-zA-Z0-9._-]/', '', (string)($_POST['username'] ?? ''));
-            $display = trim((string)($_POST['display_name'] ?? ''));
-            $role = ((string)($_POST['role'] ?? 'editor') === 'owner') ? 'owner' : 'editor';
-            $pw = (string)($_POST['password'] ?? '');
-            if ($username === '' || strlen($username) < 3) mj_admin_flash('err', 'Потребителското име е твърде кратко.');
-            elseif (strlen($pw) < 12) mj_admin_flash('err', 'Паролата трябва да е поне 12 символа.');
-            else {
-                $pdo = mj_db();
-                if (!$pdo) mj_admin_flash('err', 'Няма DB връзка.');
-                else {
-                    try {
-                        $st = $pdo->prepare("INSERT INTO users (username,display_name,password_hash,role,is_active) VALUES (?,?,?,?,1)");
-                        $st->execute([$username, $display !== '' ? $display : $username, password_hash($pw, PASSWORD_DEFAULT), $role]);
-                        mj_audit('user_create', 'user', $username, ['role'=>$role]);
-                        mj_admin_flash('ok', 'Потребителят е създаден.');
-                    } catch (Throwable $e) { mj_admin_flash('err', 'Грешка: потребителят вероятно вече съществува.'); }
-                }
-            }
-            mj_admin_redirect('users');
-
-        case 'user_toggle':
-            mj_admin_require_owner();
-            $uid = (int)($_POST['user_id'] ?? 0);
-            $active = (int)($_POST['is_active'] ?? 0) === 1 ? 1 : 0;
-            $me = mj_admin_current_user();
-            if ($uid <= 0) { mj_admin_flash('err', 'Невалиден потребител.'); mj_admin_redirect('users'); }
-            if ($me && (int)$me['id'] === $uid && $active === 0) { mj_admin_flash('err', 'Не можеш да деактивираш собствения си акаунт.'); mj_admin_redirect('users'); }
-            $pdo = mj_db();
-            if ($pdo) {
-                try { $st=$pdo->prepare("UPDATE users SET is_active=? WHERE id=?"); $st->execute([$active,$uid]); mj_audit('user_toggle','user',(string)$uid,['active'=>$active]); mj_admin_flash('ok','Потребителят е обновен.'); }
-                catch (Throwable $e) { mj_admin_flash('err','Грешка при запис.'); }
-            }
-            mj_admin_redirect('users');
-
-        case 'user_reset_password':
-            mj_admin_require_owner();
-            $uid = (int)($_POST['user_id'] ?? 0);
-            $pw = (string)($_POST['password'] ?? '');
-            $pw2 = (string)($_POST['password2'] ?? '');
-            if ($uid <= 0) mj_admin_flash('err','Невалиден потребител.');
-            elseif (strlen($pw) < 12) mj_admin_flash('err','Паролата трябва да е поне 12 символа.');
-            elseif ($pw !== $pw2) mj_admin_flash('err','Паролите не съвпадат.');
-            else {
-                $pdo = mj_db();
-                if ($pdo) {
-                    try { $st=$pdo->prepare("UPDATE users SET password_hash=? WHERE id=?"); $st->execute([password_hash($pw,PASSWORD_DEFAULT),$uid]); mj_audit('user_reset_password','user',(string)$uid); mj_admin_flash('ok','Паролата е сменена.'); }
-                    catch (Throwable $e) { mj_admin_flash('err','Грешка при запис.'); }
-                }
-            }
-            mj_admin_redirect('users');
     }
 
     mj_admin_redirect('dashboard');
@@ -791,7 +739,6 @@ function mj_admin_nav(): array {
         'security'  => 'Сигурност',
     ];
     if (mj_admin_is_owner()) {
-        $nav['users'] = 'Потребители';
         $nav['audit'] = 'Audit';
     }
     return $nav;
@@ -1492,76 +1439,6 @@ function mj_admin_view_stats(): void {
     mj_admin_footer();
 }
 
-function mj_admin_view_users(): void {
-    mj_admin_require_owner();
-    mj_admin_header('users', 'Потребители');
-    $pdo = mj_db();
-    $users = [];
-    if ($pdo) {
-        try { $users = $pdo->query("SELECT id,username,display_name,role,is_active,created_at,last_login_at FROM users ORDER BY id ASC")->fetchAll() ?: []; }
-        catch (Throwable $e) { $users = []; }
-    }
-    ?>
-    <div class="card">
-      <h2>Потребители (Owner/Editor)</h2>
-      <table>
-        <thead><tr><th>ID</th><th>Потребител</th><th>Име</th><th>Роля</th><th>Статус</th><th>Последен вход</th><th>Действие</th></tr></thead>
-        <tbody>
-        <?php foreach ($users as $u): ?>
-          <tr>
-            <td><?= (int)$u['id'] ?></td>
-            <td><?= h((string)$u['username']) ?></td>
-            <td><?= h((string)($u['display_name'] ?? '')) ?></td>
-            <td><?= h((string)$u['role']) ?></td>
-            <td><?= ((int)$u['is_active']===1) ? '<span class="badge on">активен</span>' : '<span class="badge off">изключен</span>' ?></td>
-            <td class="muted small"><?= h((string)($u['last_login_at'] ?? '-')) ?></td>
-            <td>
-              <form method="post" style="display:inline">
-                <?= mj_admin_csrf_field() ?>
-                <input type="hidden" name="action" value="user_toggle">
-                <input type="hidden" name="user_id" value="<?= (int)$u['id'] ?>">
-                <input type="hidden" name="is_active" value="<?= ((int)$u['is_active']===1) ? 0 : 1 ?>">
-                <button class="btn ghost" type="submit"><?= ((int)$u['is_active']===1) ? 'Деактивирай' : 'Активирай' ?></button>
-              </form>
-            </td>
-          </tr>
-        <?php endforeach; ?>
-        </tbody>
-      </table>
-    </div>
-
-    <div class="card">
-      <h2>Нов потребител</h2>
-      <form method="post">
-        <?= mj_admin_csrf_field() ?>
-        <input type="hidden" name="action" value="user_create">
-        <div class="grid g2">
-          <div><label>Потребителско име</label><input type="text" name="username" required minlength="3" pattern="[a-zA-Z0-9._-]+"></div>
-          <div><label>Име за показване</label><input type="text" name="display_name"></div>
-          <div><label>Роля</label><select name="role"><option value="editor">editor</option><option value="owner">owner</option></select></div>
-          <div><label>Начална парола (мин. 12)</label><input type="password" name="password" required minlength="12" autocomplete="new-password"></div>
-        </div>
-        <div class="row" style="margin-top:14px"><button class="btn primary" type="submit">Създай</button></div>
-      </form>
-    </div>
-
-    <div class="card">
-      <h2>Смяна на парола на потребител</h2>
-      <form method="post">
-        <?= mj_admin_csrf_field() ?>
-        <input type="hidden" name="action" value="user_reset_password">
-        <div class="grid g3">
-          <div><label>User ID</label><input type="number" name="user_id" min="1" required></div>
-          <div><label>Нова парола</label><input type="password" name="password" minlength="12" required autocomplete="new-password"></div>
-          <div><label>Повтори</label><input type="password" name="password2" minlength="12" required autocomplete="new-password"></div>
-        </div>
-        <div class="row" style="margin-top:14px"><button class="btn" type="submit">Смени</button></div>
-      </form>
-      <p class="muted small" style="margin-top:10px">Само Owner може да управлява потребители.</p>
-    </div>
-    <?php
-    mj_admin_footer();
-}
 
 function mj_admin_render(string $view): void {
     switch ($view) {
@@ -1573,7 +1450,6 @@ function mj_admin_render(string $view): void {
         case 'sync':      mj_admin_view_sync(); break;
         case 'settings':  mj_admin_view_settings(); break;
         case 'security':  mj_admin_view_security(); break;
-        case 'users':     mj_admin_view_users(); break;
         case 'audit':     mj_admin_view_audit(); break;
         case 'dashboard':
         default:          mj_admin_view_dashboard(); break;
