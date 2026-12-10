@@ -488,8 +488,8 @@ function mj_download_increment(string $videoId): void {
     if (!mj_hit_allowed('download', $videoId, 30)) return;
     $pdo = mj_db();
     $ipRaw = mj_client_ip();
-    $country = mj_country_from_cf();
-    if ($country === null) $country = mj_geo_country_for_ip($ipRaw);
+    $geo = mj_geo_location($ipRaw);
+    $country = $geo['country']; $city = $geo['city']; $region = $geo['region'];
     $ua = substr((string)($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 255);
     $ref = trim((string)($_SERVER['HTTP_REFERER'] ?? ''));
     $refHost = '';
@@ -500,11 +500,13 @@ function mj_download_increment(string $videoId): void {
                 ON DUPLICATE KEY UPDATE downloads = downloads + 1");
             $stmt->execute([$videoId]);
             try {
-                $log = $pdo->prepare("INSERT INTO download_log (video_id,day,country,ip_anon,ip,referrer,ip_hash,ua) VALUES (?,?,?,?,?,?,?,?)");
+                $log = $pdo->prepare("INSERT INTO download_log (video_id,day,country,city,region,ip_anon,ip,referrer,ip_hash,ua) VALUES (?,?,?,?,?,?,?,?,?,?)");
                 $log->execute([
                     $videoId,
                     gmdate('Y-m-d'),
                     $country,
+                    $city,
+                    $region,
                     mj_anonymize_ip($ipRaw),
                     substr($ipRaw,0,64),
                     $refHost !== '' ? substr($refHost,0,255) : null,
@@ -623,8 +625,10 @@ function mj_play_increment(string $videoId): void {
     $pdo = mj_db();
     if (!$pdo) return;
     $ipRaw = mj_client_ip();
-    $country = mj_country_from_cf();
-    if ($country === null) $country = mj_geo_country_for_ip($ipRaw);
+    $geo = mj_geo_location($ipRaw);
+    $country = $geo['country'];
+    $city = $geo['city'];
+    $region = $geo['region'];
     $ua = substr((string)($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 255);
     $ref = trim((string)($_SERVER['HTTP_REFERER'] ?? ''));
     $refHost = '';
@@ -634,11 +638,13 @@ function mj_play_increment(string $videoId): void {
             ON DUPLICATE KEY UPDATE plays = plays + 1");
         $stmt->execute([$videoId]);
         try {
-            $log = $pdo->prepare("INSERT INTO play_log (video_id,day,country,ip_anon,ip,referrer,ip_hash,ua) VALUES (?,?,?,?,?,?,?,?)");
+            $log = $pdo->prepare("INSERT INTO play_log (video_id,day,country,city,region,ip_anon,ip,referrer,ip_hash,ua) VALUES (?,?,?,?,?,?,?,?,?,?)");
             $log->execute([
                 $videoId,
                 gmdate('Y-m-d'),
                 $country,
+                $city,
+                $region,
                 mj_anonymize_ip($ipRaw),
                 substr($ipRaw,0,64),
                 $refHost !== '' ? substr($refHost,0,255) : null,
