@@ -51,6 +51,7 @@ CREATE TABLE `download_log` (
   `day` date NOT NULL,
   `country` char(2) DEFAULT NULL,
   `ip_anon` varchar(64) DEFAULT NULL,
+  `ip` varchar(64) DEFAULT NULL,
   `referrer` varchar(255) DEFAULT NULL,
   `ip_hash` char(64) DEFAULT NULL,
   `ua` varchar(255) DEFAULT NULL,
@@ -122,6 +123,25 @@ CREATE TABLE `play_counts` (
   `plays` int(10) unsigned NOT NULL DEFAULT 0,
   `updated_at` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
   PRIMARY KEY (`video_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!40101 SET character_set_client = utf8mb4 */;
+CREATE TABLE `play_log` (
+  `id` bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+  `video_id` varchar(64) NOT NULL,
+  `day` date NOT NULL,
+  `country` char(2) DEFAULT NULL,
+  `ip_anon` varchar(64) DEFAULT NULL,
+  `ip` varchar(64) DEFAULT NULL,
+  `referrer` varchar(255) DEFAULT NULL,
+  `ip_hash` char(64) DEFAULT NULL,
+  `ua` varchar(255) DEFAULT NULL,
+  `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
+  PRIMARY KEY (`id`),
+  KEY `idx_pl_day` (`day`),
+  KEY `idx_pl_video` (`video_id`),
+  KEY `idx_pl_country` (`country`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
 /*!40101 SET @saved_cs_client     = @@character_set_client */;

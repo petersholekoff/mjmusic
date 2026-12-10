@@ -103,6 +103,7 @@ $statements = [
         `video_id` varchar(64) NOT NULL,
         `day` date NOT NULL,
         `country` char(2) DEFAULT NULL,
+        `ip_anon` varchar(64) DEFAULT NULL,
         `referrer` varchar(255) DEFAULT NULL,
         `ip_hash` char(64) DEFAULT NULL,
         `ua` varchar(255) DEFAULT NULL,
@@ -111,6 +112,22 @@ $statements = [
         KEY `idx_dl_day` (`day`),
         KEY `idx_dl_video` (`video_id`),
         KEY `idx_dl_country` (`country`)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci",
+
+    "CREATE TABLE IF NOT EXISTS `play_log` (
+        `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+        `video_id` varchar(64) NOT NULL,
+        `day` date NOT NULL,
+        `country` char(2) DEFAULT NULL,
+        `ip_anon` varchar(64) DEFAULT NULL,
+        `referrer` varchar(255) DEFAULT NULL,
+        `ip_hash` char(64) DEFAULT NULL,
+        `ua` varchar(255) DEFAULT NULL,
+        `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
+        PRIMARY KEY (`id`),
+        KEY `idx_pl_day` (`day`),
+        KEY `idx_pl_video` (`video_id`),
+        KEY `idx_pl_country` (`country`)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci",
 ];
 
@@ -172,6 +189,17 @@ try {
 try {
     $cols = $pdo->query("SHOW COLUMNS FROM download_log LIKE 'ip_anon'")->fetchAll();
     if (!$cols) { $pdo->exec("ALTER TABLE download_log ADD COLUMN `ip_anon` varchar(64) DEFAULT NULL AFTER `country`"); echo "alter: download_log.ip_anon\n"; }
+} catch (Throwable $e) {}
+
+// download_log.ip (raw, admin-visible)
+try {
+    $cols = $pdo->query("SHOW COLUMNS FROM download_log LIKE 'ip'")->fetchAll();
+    if (!$cols) { $pdo->exec("ALTER TABLE download_log ADD COLUMN `ip` varchar(64) DEFAULT NULL AFTER `ip_anon`"); echo "alter: download_log.ip\n"; }
+} catch (Throwable $e) {}
+// play_log.ip
+try {
+    $cols = $pdo->query("SHOW COLUMNS FROM play_log LIKE 'ip'")->fetchAll();
+    if (!$cols) { $pdo->exec("ALTER TABLE play_log ADD COLUMN `ip` varchar(64) DEFAULT NULL AFTER `ip_anon`"); echo "alter: play_log.ip\n"; }
 } catch (Throwable $e) {}
 
 // Ensure analytics aggregates stay indexed for range queries.

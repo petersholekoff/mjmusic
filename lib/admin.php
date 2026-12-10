@@ -1256,6 +1256,22 @@ function mj_admin_view_security(): void {
       </form>
     </div>
     <?php
+    // Recent plays
+    $recentPlays = [];
+    if ($pdo) {
+        try {
+            $st=$pdo->prepare("SELECT pl.created_at, pl.video_id, COALESCE(s.title,pl.video_id) title, pl.country, pl.ip_anon, pl.ip, pl.referrer FROM play_log pl LEFT JOIN songs s ON s.video_id=pl.video_id ORDER BY pl.id DESC LIMIT 100");
+            $st->execute(); $recentPlays=$st->fetchAll() ?: [];
+        } catch (Throwable $e) {}
+    }
+    ?>
+    <div class="card" style="margin-top:14px"><h2>Последни слушания (Play)</h2>
+      <table><thead><tr><th>Време</th><th>Песен</th><th>Държава</th><th>IP</th><th>Referrer</th></tr></thead><tbody>
+      <?php foreach ($recentPlays as $r): ?><tr><td class="muted small"><?= h((string)$r['created_at']) ?></td><td><?= h((string)$r['title']) ?></td><td><?= h((string)($r['country'] ?? '-')) ?></td><td class="muted small"><?= h((string)($r['ip'] ?? $r['ip_anon'] ?? '-')) ?></td><td class="muted small"><?= h((string)($r['referrer'] ?? '-')) ?></td></tr><?php endforeach; ?>
+      <?php if (!$recentPlays): ?><tr><td colspan="5" class="muted">Няма логове още. (записва се оттук нататък)</td></tr><?php endif; ?>
+      </tbody></table>
+    </div>
+    <?php
     mj_admin_footer();
 }
 
@@ -1384,7 +1400,7 @@ function mj_admin_view_stats(): void {
             $st->execute([$since]); $byCountry=$st->fetchAll() ?: [];
         } catch (Throwable $e) {}
         try {
-            $st=$pdo->prepare("SELECT dl.created_at, dl.video_id, COALESCE(s.title,dl.video_id) title, dl.country, dl.ip_anon, dl.referrer FROM download_log dl LEFT JOIN songs s ON s.video_id=dl.video_id ORDER BY dl.id DESC LIMIT 100");
+            $st=$pdo->prepare("SELECT dl.created_at, dl.video_id, COALESCE(s.title,dl.video_id) title, dl.country, dl.ip_anon, dl.ip, dl.referrer FROM download_log dl LEFT JOIN songs s ON s.video_id=dl.video_id ORDER BY dl.id DESC LIMIT 100");
             $st->execute(); $recent=$st->fetchAll() ?: [];
         } catch (Throwable $e) {}
         try {
@@ -1429,8 +1445,8 @@ function mj_admin_view_stats(): void {
         </tbody></table>
       </div>
       <div class="card"><h2>Последни сваляния</h2>
-        <table><thead><tr><th>Време</th><th>Песен</th><th>Държава</th><th>IP (anon)</th></tr></thead><tbody>
-        <?php foreach ($recent as $r): ?><tr><td class="muted small"><?= h((string)$r['created_at']) ?></td><td><?= h((string)$r['title']) ?></td><td><?= h((string)($r['country'] ?? '-')) ?></td><td class="muted small"><?= h((string)($r['ip_anon'] ?? '-')) ?></td></tr><?php endforeach; ?>
+        <table><thead><tr><th>Време</th><th>Песен</th><th>Държава</th><th>IP</th></tr></thead><tbody>
+        <?php foreach ($recent as $r): ?><tr><td class="muted small"><?= h((string)$r['created_at']) ?></td><td><?= h((string)$r['title']) ?></td><td><?= h((string)($r['country'] ?? '-')) ?></td><td class="muted small"><?= h((string)($r['ip'] ?? $r['ip_anon'] ?? '-')) ?></td></tr><?php endforeach; ?>
         <?php if (!$recent): ?><tr><td colspan="4" class="muted">Няма логове още.</td></tr><?php endif; ?>
         </tbody></table>
       </div>
