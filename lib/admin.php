@@ -407,8 +407,12 @@ function mj_admin_dispatch(): void {
 
 
     if ($action === 'forgot_password') {
-        $left = mj_admin_locked_for();
-        if ($left > 0) { mj_admin_flash('err', 'Изчакай ' . (int)ceil($left/60) . ' мин.'); mj_admin_redirect('forgot'); }
+        // Deliberately independent of the login lockout: a locked-out admin must
+        // still be able to recover their account. Only throttle rapid repeats.
+        if (!mj_hit_allowed('forgot', mj_client_ip(), 2)) {
+            mj_admin_flash('err', 'Изчакай няколко минути преди нов опит.');
+            mj_admin_redirect('forgot');
+        }
         $username = trim((string)($_POST['username'] ?? 'admin'));
         if ($username === '') $username = 'admin';
         $res = mj_password_reset_create($username);
@@ -684,25 +688,9 @@ function mj_admin_dispatch(): void {
 
         case 'prune_stats':
             $days = max(30, min(3650, (int)($_POST['days'] ?? 365)));
-            $pdo = mj_db();
-            $n = 0;
-            if ($pdo) {
-                try {
-                    $since = gmdate('Y-m-d', strtotime('-' . $days . ' days'));
-                    foreach ([
-                        "DELETE FROM ip_stats WHERE day < ?",
-                        "DELETE FROM visitor_hashes WHERE day < ?",
-                        "DELETE FROM hit_guard WHERE last_hit < ?",
-                    ] as $i => $sql) {
-                        $st = $pdo->prepare($sql);
-                        $st->execute([$i === 2 ? gmdate('Y-m-d H:i:s', strtotime('-1 day')) : $since]);
-                        $n += $st->rowCount();
-                    }
-                } catch (Throwable $e) {
-                    mj_admin_flash('err', 'Грешка при изчистване: ' . $e->getMessage());
-                    mj_admin_redirect('settings');
-                }
-            }
+            $n = mj_prune_old_stats($days);
+            mj_setting_set('retention_days', (string)$days);
+            mj_audit('prune_stats', 'stats', null, ['days' => $days, 'deleted' => $n]);
             mj_admin_flash('ok', 'Изчистени ' . $n . ' стари записа (по-стари от ' . $days . ' дни).');
             mj_admin_redirect('settings');
 
@@ -1260,15 +1248,15 @@ function mj_admin_view_security(): void {
     $recentPlays = [];
     if ($pdo) {
         try {
-            $st=$pdo->prepare("SELECT pl.created_at, pl.video_id, COALESCE(s.title,pl.video_id) title, pl.country, pl.ip_anon, pl.ip, pl.referrer FROM play_log pl LEFT JOIN songs s ON s.video_id=pl.video_id ORDER BY pl.id DESC LIMIT 100");
+            $st=$pdo->prepare("SELECT pl.created_at, pl.video_id, COALESCE(s.title,pl.video_id) title, pl.country, pl.city, pl.region, pl.ip_anon, pl.ip, pl.referrer FROM play_log pl LEFT JOIN songs s ON s.video_id=pl.video_id ORDER BY pl.id DESC LIMIT 100");
             $st->execute(); $recentPlays=$st->fetchAll() ?: [];
         } catch (Throwable $e) {}
     }
     ?>
     <div class="card" style="margin-top:14px"><h2>Последни слушания (Play)</h2>
-      <table><thead><tr><th>Време</th><th>Песен</th><th>Държава</th><th>IP</th><th>Referrer</th></tr></thead><tbody>
-      <?php foreach ($recentPlays as $r): ?><tr><td class="muted small"><?= h((string)$r['created_at']) ?></td><td><?= h((string)$r['title']) ?></td><td><?= h((string)($r['country'] ?? '-')) ?></td><td class="muted small"><?= h((string)($r['ip'] ?? $r['ip_anon'] ?? '-')) ?></td><td class="muted small"><?= h((string)($r['referrer'] ?? '-')) ?></td></tr><?php endforeach; ?>
-      <?php if (!$recentPlays): ?><tr><td colspan="5" class="muted">Няма логове още. (записва се оттук нататък)</td></tr><?php endif; ?>
+      <table><thead><tr><th>Време</th><th>Песен</th><th>Държава</th><th>Град / Регион</th><th>IP</th><th>Referrer</th></tr></thead><tbody>
+      <?php foreach ($recentPlays as $r): $loc = trim(implode(', ', array_filter([(string)($r['city'] ?? ''), (string)($r['region'] ?? '')]))); ?><tr><td class="muted small"><?= h((string)$r['created_at']) ?></td><td><?= h((string)$r['title']) ?></td><td><?= h((string)($r['country'] ?? '-')) ?></td><td class="muted small"><?= h($loc !== '' ? $loc : '-') ?></td><td class="muted small"><?= h((string)($r['ip'] ?? $r['ip_anon'] ?? '-')) ?></td><td class="muted small"><?= h((string)($r['referrer'] ?? '-')) ?></td></tr><?php endforeach; ?>
+      <?php if (!$recentPlays): ?><tr><td colspan="6" class="muted">Няма логове още. (записва се оттук нататък)</td></tr><?php endif; ?>
       </tbody></table>
     </div>
     <?php
@@ -1402,7 +1390,7 @@ function mj_admin_view_stats(): void {
             $st->execute([$since]); $byCountry=$st->fetchAll() ?: [];
         } catch (Throwable $e) {}
         try {
-            $st=$pdo->prepare("SELECT dl.created_at, dl.video_id, COALESCE(s.title,dl.video_id) title, dl.country, dl.ip_anon, dl.ip, dl.referrer FROM download_log dl LEFT JOIN songs s ON s.video_id=dl.video_id ORDER BY dl.id DESC LIMIT 100");
+            $st=$pdo->prepare("SELECT dl.created_at, dl.video_id, COALESCE(s.title,dl.video_id) title, dl.country, dl.city, dl.region, dl.ip_anon, dl.ip, dl.referrer FROM download_log dl LEFT JOIN songs s ON s.video_id=dl.video_id ORDER BY dl.id DESC LIMIT 100");
             $st->execute(); $recent=$st->fetchAll() ?: [];
         } catch (Throwable $e) {}
         try {
@@ -1435,7 +1423,7 @@ function mj_admin_view_stats(): void {
         <?php foreach ($byCountry as $r): $cc=strtoupper((string)$r['country']); $name=$countryNames[$cc] ?? $cc; ?><tr><td><?= h($name) ?> <span class="muted small">(<?= h($cc) ?>)</span></td><td><b><?= (int)$r['c'] ?></b></td></tr><?php endforeach; ?>
         <?php if (!$byCountry): ?><tr><td colspan="2" class="muted">Няма GeoIP данни още.</td></tr><?php endif; ?>
         </tbody></table>
-        <p class="muted small" style="margin-top:10px">Държавата се взима от Cloudflare header (`CF-IPCountry`) или локален GeoIP (ако е наличен). IP се пази анонимизирано.</p>
+        <p class="muted small" style="margin-top:10px">Държавата идва от Cloudflare (`CF-IPCountry`); град/регион — от Cloudflare managed transform „Add visitor location headers“ (`CF-IPCity`, `CF-IPRegion`) или локален GeoIP, ако е наличен. IP се пази за статистика и се изчиства според retention политиката.</p>
       </div>
     </div>
 
@@ -1447,9 +1435,9 @@ function mj_admin_view_stats(): void {
         </tbody></table>
       </div>
       <div class="card"><h2>Последни сваляния</h2>
-        <table><thead><tr><th>Време</th><th>Песен</th><th>Държава</th><th>IP</th></tr></thead><tbody>
-        <?php foreach ($recent as $r): ?><tr><td class="muted small"><?= h((string)$r['created_at']) ?></td><td><?= h((string)$r['title']) ?></td><td><?= h((string)($r['country'] ?? '-')) ?></td><td class="muted small"><?= h((string)($r['ip'] ?? $r['ip_anon'] ?? '-')) ?></td></tr><?php endforeach; ?>
-        <?php if (!$recent): ?><tr><td colspan="4" class="muted">Няма логове още.</td></tr><?php endif; ?>
+        <table><thead><tr><th>Време</th><th>Песен</th><th>Държава</th><th>Град / Регион</th><th>IP</th></tr></thead><tbody>
+        <?php foreach ($recent as $r): $loc = trim(implode(', ', array_filter([(string)($r['city'] ?? ''), (string)($r['region'] ?? '')]))); ?><tr><td class="muted small"><?= h((string)$r['created_at']) ?></td><td><?= h((string)$r['title']) ?></td><td><?= h((string)($r['country'] ?? '-')) ?></td><td class="muted small"><?= h($loc !== '' ? $loc : '-') ?></td><td class="muted small"><?= h((string)($r['ip'] ?? $r['ip_anon'] ?? '-')) ?></td></tr><?php endforeach; ?>
+        <?php if (!$recent): ?><tr><td colspan="5" class="muted">Няма логове още.</td></tr><?php endif; ?>
         </tbody></table>
       </div>
     </div>

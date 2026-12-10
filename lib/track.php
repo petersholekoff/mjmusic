@@ -164,6 +164,40 @@ function mj_geo_country_for_ip(string $ip): ?string {
     return null;
 }
 
+/** Normalise a geo header value (Cloudflare managed transforms may URL-encode). */
+function mj_geo_header(string $key, int $max = 120): ?string {
+    $v = trim((string)($_SERVER[$key] ?? ''));
+    if ($v === '') return null;
+    if (strpos($v, '%') !== false) {
+        $decoded = rawurldecode($v);
+        if ($decoded !== '') $v = $decoded;
+    }
+    // Strip control chars and clamp length.
+    $v = preg_replace('/[\x00-\x1F\x7F]/u', '', $v) ?? $v;
+    $v = trim($v);
+    return $v === '' ? null : (function_exists('mb_substr') ? mb_substr($v, 0, $max, 'UTF-8') : substr($v, 0, $max));
+}
+
+/**
+ * Country / city / region for an IP.
+ *
+ * Primary source is Cloudflare's visitor-location headers (no external call,
+ * no raw IP leaves the server). Country may additionally fall back to a local
+ * GeoIP database when one is installed. City/region require the Cloudflare
+ * "Add visitor location headers" managed transform.
+ *
+ * @return array{country:?string,city:?string,region:?string}
+ */
+function mj_geo_location(string $ip = ''): array {
+    $country = mj_country_from_cf();
+    $city = mj_geo_header('HTTP_CF_IPCITY');
+    $region = mj_geo_header('HTTP_CF_IPREGION') ?? mj_geo_header('HTTP_CF_REGION');
+    if ($country === null && $ip !== '') {
+        $country = mj_geo_country_for_ip($ip);
+    }
+    return ['country' => $country, 'city' => $city, 'region' => $region];
+}
+
 /** Read a key/value site setting (cached per request). */
 function mj_setting(string $key, string $default = ''): string {
     static $cache = [];
@@ -356,6 +390,7 @@ function mj_iso_duration(int $seconds): string {
 }
 
 function mj_track(string $page): void {
+    mj_maybe_prune();
     $pdo = mj_db();
     if (mj_setting('analytics_enabled', '1') !== '1') return;
     $today = gmdate('Y-m-d');
@@ -379,10 +414,12 @@ function mj_track(string $page): void {
                 $refDomain = is_string($host) ? strtolower($host) : '';
                 if ($refDomain === 'mjmusic.top' || $refDomain === 'www.mjmusic.top') $refDomain = '';
             }
-            // Country comes from Cloudflare's CF-IPCountry header (no third-party
-            // call, no raw IP sent anywhere). City is intentionally not stored.
-            $country = mj_country_from_cf();
-            $city = null;
+            // Country/city come from Cloudflare's visitor-location headers (no
+            // third-party call, no raw IP sent anywhere). City/region need the
+            // CF "Add visitor location headers" managed transform.
+            $geo = mj_geo_location();
+            $country = $geo['country'];
+            $city = $geo['city'];
             $ipVal = $ip ?: '0.0.0.0';
             $stmt = $pdo->prepare("INSERT INTO ip_stats(day,ip,page,views,last_seen,user_agent,referrer,country,city) VALUES(?,?,?,?,NOW(),?,?,?,?)
                 ON DUPLICATE KEY UPDATE views = views + 1, last_seen = NOW(), user_agent = VALUES(user_agent), referrer = IF(VALUES(referrer) <> '', VALUES(referrer), referrer), country = COALESCE(VALUES(country), country), city = COALESCE(VALUES(city), city)");
@@ -452,21 +489,65 @@ function mj_hit_allowed(string $kind, string $item, int $minutes = 30): bool {
     $pdo = mj_db();
     if (!$pdo) return true;
     try {
-        $stmt = $pdo->prepare("SELECT last_hit FROM hit_guard WHERE kind=? AND item=? AND ip=?");
+        // Compare in UTC inside the DB. NOW() uses the session timezone, which
+        // can differ from PHP's clock and silently make every hit look recent.
+        $stmt = $pdo->prepare("SELECT TIMESTAMPDIFF(SECOND, last_hit, UTC_TIMESTAMP()) AS age FROM hit_guard WHERE kind=? AND item=? AND ip=?");
         $stmt->execute([$kind, $item, $ip]);
         $row = $stmt->fetch();
-        if ($row && !empty($row['last_hit'])) {
-            $last = strtotime((string)$row['last_hit']);
-            if ($last !== false && (time() - $last) < ($minutes * 60)) {
+        if ($row && isset($row['age']) && $row['age'] !== null) {
+            $age = (int)$row['age'];
+            // Negative age = legacy row written with a local (future) clock;
+            // treat it as stale so it gets refreshed instead of blocking.
+            if ($age >= 0 && $age < ($minutes * 60)) {
                 return false;
             }
         }
-        $stmt = $pdo->prepare("INSERT INTO hit_guard(kind,item,ip,last_hit) VALUES(?,?,?,NOW()) ON DUPLICATE KEY UPDATE last_hit=NOW()");
+        $stmt = $pdo->prepare("INSERT INTO hit_guard(kind,item,ip,last_hit) VALUES(?,?,?,UTC_TIMESTAMP()) ON DUPLICATE KEY UPDATE last_hit=UTC_TIMESTAMP()");
         $stmt->execute([$kind, $item, $ip]);
         return true;
     } catch (Throwable $e) {
         return true;
     }
+}
+
+/**
+ * Delete detailed analytics rows older than the retention window.
+ * Returns the number of deleted rows (best effort).
+ */
+function mj_prune_old_stats(int $days): int {
+    $pdo = mj_db();
+    if (!$pdo) return 0;
+    $days = max(1, min(3650, $days));
+    $cutoff = gmdate('Y-m-d', strtotime('-' . $days . ' days'));
+    $n = 0;
+    $jobs = [
+        ["DELETE FROM ip_stats WHERE day < ?", [$cutoff]],
+        ["DELETE FROM visitor_hashes WHERE day < ?", [$cutoff]],
+        ["DELETE FROM download_log WHERE day < ?", [$cutoff]],
+        ["DELETE FROM play_log WHERE day < ?", [$cutoff]],
+        ["DELETE FROM hit_guard WHERE last_hit < UTC_TIMESTAMP() - INTERVAL 1 DAY OR last_hit > UTC_TIMESTAMP() + INTERVAL 1 HOUR", []],
+        ["DELETE FROM password_resets WHERE expires_at < UTC_TIMESTAMP() - INTERVAL 7 DAY", []],
+    ];
+    foreach ($jobs as [$sql, $params]) {
+        try {
+            $st = $pdo->prepare($sql);
+            $st->execute($params);
+            $n += $st->rowCount();
+        } catch (Throwable $e) { /* table may not exist yet */ }
+    }
+    return $n;
+}
+
+/** Run automatic pruning at most once per day. */
+function mj_maybe_prune(): void {
+    static $done = false;
+    if ($done) return;
+    $done = true;
+    $today = gmdate('Y-m-d');
+    if (mj_setting('last_prune_day', '') === $today) return;
+    // Claim the slot first so concurrent requests don't all prune at once.
+    mj_setting_set('last_prune_day', $today);
+    mj_prune_old_stats((int)mj_setting('retention_days', '365'));
 }
 
 function mj_download_count(string $videoId): int {
@@ -490,7 +571,7 @@ function mj_download_increment(string $videoId): void {
     $ipRaw = mj_client_ip();
     $geo = mj_geo_location($ipRaw);
     $country = $geo['country']; $city = $geo['city']; $region = $geo['region'];
-    $ua = substr((string)($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 255);
+    $ua = substr((string)($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 120);
     $ref = trim((string)($_SERVER['HTTP_REFERER'] ?? ''));
     $refHost = '';
     if ($ref !== '') { $h = parse_url($ref, PHP_URL_HOST); $refHost = is_string($h) ? strtolower($h) : ''; }
@@ -629,7 +710,7 @@ function mj_play_increment(string $videoId): void {
     $country = $geo['country'];
     $city = $geo['city'];
     $region = $geo['region'];
-    $ua = substr((string)($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 255);
+    $ua = substr((string)($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 120);
     $ref = trim((string)($_SERVER['HTTP_REFERER'] ?? ''));
     $refHost = '';
     if ($ref !== '') { $h = parse_url($ref, PHP_URL_HOST); $refHost = is_string($h) ? strtolower($h) : ''; }

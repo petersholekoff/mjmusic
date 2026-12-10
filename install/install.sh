@@ -61,9 +61,9 @@ FLUSH PRIVILEGES;"
 echo "Importing schema..."
 mysql "$DB_NAME" < "$ROOT_DIR/install/sql/schema.sql"
 
-echo "Running migrations..."
-php "$ROOT_DIR/bin/migrate.php"
-
+# Create the admin password config BEFORE migrations so bin/migrate.php can
+# bootstrap the owner `users` row from it (otherwise a random password is
+# generated and the one printed here would not work).
 if [[ ! -f "$ROOT_DIR/data/admin-config.php" ]]; then
   ADMIN_PASS="${ADMIN_PASS:-$(rand)}"
   ADMIN_HASH="$(ADMIN_PASS="$ADMIN_PASS" php -r 'echo password_hash(getenv("ADMIN_PASS"), PASSWORD_DEFAULT);')"
@@ -75,11 +75,14 @@ return [
 ];
 PHP
   chmod 640 "$ROOT_DIR/data/admin-config.php"
-  echo "Created admin user."
+  echo "Created admin password config."
   echo "ADMIN_PASSWORD=$ADMIN_PASS"
 else
   echo "Admin config exists (unchanged)."
 fi
+
+echo "Running migrations..."
+php "$ROOT_DIR/bin/migrate.php"
 
 mkdir -p "$ROOT_DIR/data" "$ROOT_DIR/public_html/downloads" "$ROOT_DIR/public_html/thumbs" "$ROOT_DIR/public_html/og"
 touch "$ROOT_DIR/public_html/downloads/.gitkeep"

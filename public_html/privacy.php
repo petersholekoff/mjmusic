@@ -46,10 +46,10 @@ footer a{color:#c7b9bb;text-decoration:none;border-bottom:1px solid #54343a}
 
   <h2>1. Data we collect</h2>
   <ul>
-    <li><strong>Usage analytics.</strong> When you open a page, we record the page path, the date, an anonymised visitor identifier (a one-way hash of network and browser details), the country (from Cloudflare's <code>CF-IPCountry</code> header) and whether the request looked like a bot. We do <em>not</em> store your raw IP address, full user agent or referrer for regular page views.</li>
-    <li><strong>Music interactions.</strong> We count plays and downloads per track so we can see which releases are popular. These counters do not identify you.</li>
-    <li><strong>Security data.</strong> To block abuse we may briefly store truncated request metadata and rate-limit state. This is kept only as long as needed to protect the site.</li>
-    <li><strong>Admin access.</strong> The private admin area records login attempts and session metadata to prevent unauthorised access. It is not public and is restricted by network and password.</li>
+    <li><strong>Page analytics.</strong> When you open a page, we record the page path, the date, an anonymised visitor identifier (a one-way daily hash derived from network and browser details), the referring domain, a shortened browser user-agent string, and a coarse location (country, plus city/region when Cloudflare provides it). For these page-view records we store an anonymised (truncated or zeroed) form of your IP address, not the full address.</li>
+    <li><strong>Music interactions.</strong> When you play or download a track, we increment a counter and may store event details: the track, the date, country/city/region derived from Cloudflare, the IP address used for the request, a daily hash of that address, a shortened user-agent string and the referring domain. This helps us understand our reach and detect fake or automated counts. These event records are pruned automatically as described in section 5.</li>
+    <li><strong>Security data.</strong> To block abuse and protect the admin area we record login attempts, rate-limit state and security events, including IP address and limited request metadata. This is kept only as long as needed to protect the site.</li>
+    <li><strong>Admin access.</strong> The private admin area records login attempts, audit events and session metadata (including IP address) to prevent unauthorised access. It is not public and is restricted by network and password.</li>
   </ul>
 
   <h2>2. Cookies and local storage</h2>
@@ -67,7 +67,7 @@ footer a{color:#c7b9bb;text-decoration:none;border-bottom:1px solid #54343a}
   <p>Where the GDPR applies, we rely on our legitimate interest in operating a secure website and understanding aggregate usage (Article 6(1)(f)), and on your consent where required for optional third-party embeds.</p>
 
   <h2>5. Retention</h2>
-  <p>Aggregate page-view and play/download counters are kept for trend reporting. Detailed analytics records (anonymised visitor hashes, country and rate-limit data) are pruned automatically; detailed rows older than <?= max(30, $retention) ?> days are removed. Security rate-limit entries expire within about a day.</p>
+  <p>Aggregate page-view and play/download counters are kept for trend reporting. Detailed analytics records (visitor hashes, IP addresses, user-agent strings, referrer and location) are pruned automatically; detailed rows older than <?= max(30, $retention) ?> days are removed. Security rate-limit entries expire within about a day, and expired password-reset tokens are deleted after a short grace period.</p>
 
   <h2>6. Third parties</h2>
   <ul>

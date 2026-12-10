@@ -17,9 +17,9 @@ sudo ./install/install.sh
 The installer will:
 - create `data/db-config.php` (if missing)
 - create MariaDB database/user (defaults: `mjmusic` / `mjmusic`)
-- import `install/sql/schema.sql`
-- run `bin/migrate.php`
 - create `data/admin-config.php` with a generated admin password (printed once)
+- import `install/sql/schema.sql`
+- run `bin/migrate.php` (bootstraps the owner `users` row from the admin password config)
 
 ## Manual install
 

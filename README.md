@@ -8,10 +8,10 @@ This repository contains the current production PHP codebase (songs, releases, d
 
 - Public site: home, releases, song pages, MP3 downloads, playlists, privacy policy, sitemap/robots/manifest.
 - Song catalog backed by MariaDB (`songs`, `playlists`, `song_meta`, counters/stats tables).
-- Admin backend (`/badmin.php`): password login (bcrypt), CSRF, rate limiting, session hardening, song metadata/hide/pin, playlists, download/file overview, YouTube cookie upload + sync trigger, settings, security/password change.
-- Privacy-minded analytics: bot filtering, anonymized IP storage, country via `CF-IPCountry` (no third-party IP geolocation API), aggregated counters.
+- Admin backend (`/badmin.php`): single-owner password login (bcrypt), CSRF, rate limiting, session hardening, song metadata/hide/pin, playlists, download/file overview, YouTube cookie upload + sync trigger, hero image upload, editable artist profile/about text, settings, security/password change, forgot-password recovery, analytics dashboard.
+- Privacy-minded analytics: bot filtering, anonymised page-view IPs, country/city/region from Cloudflare visitor-location headers (no third-party IP geolocation API), aggregated counters, automatic retention pruning.
 - Security baseline: CSP (report-only rollout), security headers, hardened `.htaccess` rules, safe download redirect to static MP3 files (Range/edge-cache friendly).
-- Media tooling: `bin/migrate.php` (idempotent DB migrations), `bin/generate-media.php` (16:9 WebP thumbnails/OG images).
+- Media tooling: `bin/migrate.php` (idempotent DB migrations), `bin/generate-media.php` (16:9 WebP thumbnails/OG images), `bin/prune.php` (retention), `bin/deploy.sh` (safe code deploy).
 
 ## Stack
 
@@ -40,8 +40,24 @@ php bin/generate-media.php
 ## Admin
 
 - URL: `/badmin.php`
-- Create `data/admin-config.php` (see `data/admin-config.example.php`) with a bcrypt `password_hash`.
+- Run `php bin/migrate.php` once: it creates the `users` table and bootstraps the owner account (prints a generated password once on a clean install).
+- Add an optional recovery email in the admin profile to enable reset links by mail. Reset links are also written to `data/last-reset-link.txt` (mode `0600`) so the owner can recover without a mail transport.
 - For production, place admin behind Cloudflare Access / trusted network and use HTTPS.
+
+## Analytics and retention
+
+- Country comes from Cloudflare's `CF-IPCountry` header. For city/region, enable the Cloudflare **Managed Transform → Add visitor location headers** (`CF-IPCity`, `CF-IPRegion`) on the zone.
+- Page views store anonymised IPs; play/download events store the request IP, a daily hash and a shortened user-agent for abuse detection. Configure `retention_days` in the admin settings; rows are pruned automatically once a day and can be pruned manually with `php bin/prune.php`.
+
+## Deploy
+
+```bash
+# Backs up code + DB on the server, rsyncs code only, fixes ownership/perms,
+# runs migrations and checks the public site.
+MJ_REMOTE=root@your-server MJ_CONFIRM=yes ./bin/deploy.sh
+```
+
+The deploy script never touches music files, thumbnails, uploaded hero art or `data/`, and never uses `--delete`.
 
 ## Project layout
 
