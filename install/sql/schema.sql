@@ -45,6 +45,24 @@ CREATE TABLE `download_counts` (
 /*!40101 SET character_set_client = @saved_cs_client */;
 /*!40101 SET @saved_cs_client     = @@character_set_client */;
 /*!40101 SET character_set_client = utf8mb4 */;
+CREATE TABLE `download_log` (
+  `id` bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+  `video_id` varchar(64) NOT NULL,
+  `day` date NOT NULL,
+  `country` char(2) DEFAULT NULL,
+  `ip_anon` varchar(64) DEFAULT NULL,
+  `referrer` varchar(255) DEFAULT NULL,
+  `ip_hash` char(64) DEFAULT NULL,
+  `ua` varchar(255) DEFAULT NULL,
+  `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
+  PRIMARY KEY (`id`),
+  KEY `idx_dl_day` (`day`),
+  KEY `idx_dl_video` (`video_id`),
+  KEY `idx_dl_country` (`country`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!40101 SET character_set_client = utf8mb4 */;
 CREATE TABLE `hit_guard` (
   `kind` varchar(16) NOT NULL,
   `item` varchar(64) NOT NULL,
@@ -80,6 +98,21 @@ CREATE TABLE `page_views_daily` (
   `unique_visitors` int(10) unsigned NOT NULL DEFAULT 0,
   PRIMARY KEY (`day`,`page`),
   KEY `idx_pvd_day` (`day`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!40101 SET character_set_client = utf8mb4 */;
+CREATE TABLE `password_resets` (
+  `id` bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+  `user_id` int(10) unsigned NOT NULL,
+  `token_hash` char(64) NOT NULL,
+  `expires_at` datetime NOT NULL,
+  `used_at` datetime DEFAULT NULL,
+  `ip` varchar(64) DEFAULT NULL,
+  `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
+  PRIMARY KEY (`id`),
+  KEY `idx_pr_user` (`user_id`),
+  KEY `idx_pr_token` (`token_hash`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
 /*!40101 SET @saved_cs_client     = @@character_set_client */;
@@ -172,6 +205,7 @@ CREATE TABLE `users` (
   `id` int(10) unsigned NOT NULL AUTO_INCREMENT,
   `username` varchar(64) NOT NULL,
   `display_name` varchar(120) NOT NULL DEFAULT '',
+  `email` varchar(190) DEFAULT NULL,
   `password_hash` varchar(255) NOT NULL,
   `role` varchar(32) NOT NULL DEFAULT 'editor',
   `is_active` tinyint(1) NOT NULL DEFAULT 1,
